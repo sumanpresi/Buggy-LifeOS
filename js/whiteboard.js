@@ -60,7 +60,11 @@
       lag and the eraser visually misbehaving on high-frequency,
       high-resolution mobile input. */
 import { state, persist, uid, esc } from './state.js';
+import { openShareBoardDialog } from './share.js';
+import { sanitizeHtml } from './sanitize.js';
+import { decorateLinks, stripPreviewCards } from './link-preview.js';
 import { toast } from './ui.js';
+import { moveToTrash } from './trash.js';
 
 const COLORS = ["#1B1B1A", "#DC2626", "#2563EB", "#16A34A", "#F59E0B", "#7C3AED"];
 const WIDTHS = { thin: 2, medium: 4, thick: 8 };
@@ -85,16 +89,45 @@ function inst(boardId) {
   }
   return instances[boardId];
 }
-function activeBrainstormBoard() {
-  const boards = state.brainstormBoards || [];
-  let b = boards.find(x => x.id === state.activeBrainstormBoard && !x.archived && !x.deleted);
+/* Surfaces that carry tabs. The GSI Brainstorming board was the only one;
+   Day Of now has the same thing, with its own separate set of tabs — a
+   day's scratch thinking and a project's brainstorming are different
+   material, and sharing one tab strip would have made the two pages two
+   views of the same board rather than two boards.
+
+   Everything below reads the collection through this table instead of
+   naming state.brainstormBoards directly, which is what lets a second
+   surface exist without a second copy of the tab code. All three tabbed
+   surfaces share it. */
+const TAB_SURFACES = {
+  gsi:   { list: "brainstormBoards", active: "activeBrainstormBoard", prefix: "bb_" },
+  dayof: { list: "dayofBoards",      active: "activeDayofBoard",      prefix: "db_" },
+  /* Communication's whiteboard. The surface id is still "overview" — it
+     began life as the Overview page's single flat canvas, and every DOM id
+     (#whiteboardCanvas-overview and friends) plus initWhiteboard("overview")
+     is built from it. Renaming would touch two dozen ids to no benefit; the
+     heading is what the person reads. Its old flat content in
+     state.whiteboards.overview is migrated into the first tab by merge() in
+     state.js, so nothing drawn before this change is lost. */
+  overview: { list: "commBoards", active: "activeCommBoard", prefix: "cb_" },
+};
+const isTabSurface = id => Object.prototype.hasOwnProperty.call(TAB_SURFACES, id);
+function tabList(surface) {
+  const key = TAB_SURFACES[surface].list;
+  if (!Array.isArray(state[key])) state[key] = [];
+  return state[key];
+}
+function activeBrainstormBoard(surface = "gsi") {
+  const cfg = TAB_SURFACES[surface];
+  const boards = tabList(surface);
+  let b = boards.find(x => x.id === state[cfg.active] && !x.archived && !x.deleted);
   if (!b) b = boards.find(x => !x.archived && !x.deleted) || boards[0];
-  if (b && state.activeBrainstormBoard !== b.id) state.activeBrainstormBoard = b.id;
+  if (b && state[cfg.active] !== b.id) state[cfg.active] = b.id;
   return b || null;
 }
 function board(boardId) {
-  if (boardId === "gsi") {
-    const b = activeBrainstormBoard();
+  if (isTabSurface(boardId)) {
+    const b = activeBrainstormBoard(boardId);
     if (!b) return { strokes: [], objects: [], connectors: [] }; // no tabs at all (shouldn't happen — addBrainstormBoard always leaves one)
     b.objects = b.objects || [];
     b.connectors = b.connectors || [];
@@ -124,7 +157,18 @@ export function mergeBoardData(a, b) {
   if (!b) return a;
   const strokes = [], seenStrokes = new Set();
   [...(a.strokes || []), ...(b.strokes || [])].forEach(s => {
-    const key = s.id || JSON.stringify(s.points[0]) + s.color + s.points.length; // fallback for strokes saved before ids existed
+    /* The fallback key for id-less strokes must not depend on anything
+       that legitimate maintenance can change. It used to include
+       points.length — which "Reclaim space" alters by design when it
+       thins redundant points. A thinned stroke and its unthinned copy on
+       another device therefore hashed differently, so the merge treated
+       them as two separate strokes and kept BOTH. Every sync after a
+       cleanup re-added the dense originals alongside the simplified ones,
+       which is why a reclaimed 625 KB document grew back past 1.4 MB.
+
+       First point, last point and colour identify the same drawn line
+       regardless of how many intermediate points survive. */
+    const key = s.id || (JSON.stringify(s.points[0]) + JSON.stringify(s.points[s.points.length - 1]) + s.color);
     if (!seenStrokes.has(key)) { seenStrokes.add(key); strokes.push(s); }
   });
   // Strokes are add-only and immutable once drawn (an eraser stroke is
@@ -188,15 +232,119 @@ export function initWhiteboard(boardId) {
       if (wrap) new ResizeObserver(() => sizeCanvas(boardId)).observe(wrap);
     }
     s.initialized = true;
-    if (boardId === "gsi") s.zoomPct = (activeBrainstormBoard() || {}).zoom || 100; // restore the active tab's own zoom on first mount
+    if (isTabSurface(boardId)) s.zoomPct = (activeBrainstormBoard(boardId) || {}).zoom || 100; // restore the active tab's own zoom on first mount
   }
-  if (boardId === "gsi") renderBrainstormTabs();
+  if (isTabSurface(boardId)) renderBrainstormTabs(boardId);
   sizeCanvas(boardId);
 }
 
 // Same "measured while hidden" concern as everywhere else a canvas or
 // textarea gets sized in this app — call this again once the board's
 // page is actually visible, not just once at initial construction.
+/* Legacy whiteboard storage left behind by the move to tabs.
+
+   Board content used to live in state.whiteboards, keyed by surface.
+   Those surfaces are tabbed now, so board() resolves through TAB_SURFACES
+   into commBoards / brainstormBoards / dayofBoards and never reads the old
+   entries for them — yet they are still saved and uploaded on every sync.
+
+   NOT all of state.whiteboards is dead: board() still falls back to it for
+   any surface that ISN'T tabbed, so an entry like `personal` is live data
+   and must never be touched.
+
+   HOW "ALREADY MIGRATED" IS PROVED.
+
+   The first version of this compared counts — 227 legacy strokes, 227 live
+   strokes, therefore safe. That proves nothing: two boards can hold the
+   same number of completely different drawings.
+
+   Comparing full content is the obvious correction and is also wrong, just
+   in the other direction. A sticky note is editable: the live copy of a
+   migrated note has usually been changed since — in this project's own
+   data every legacy note lacks the `html` field its live counterpart has,
+   because the text was edited after the migration. Demanding equality
+   would refuse to clean up boards that migrated perfectly well.
+
+   Identity is the right test, and both records carry a stable id. Every
+   legacy stroke and note must have a counterpart WITH THE SAME ID in the
+   live board. That proves the item made the journey; whatever happened to
+   it afterwards is the live copy's business, and the live copy is the one
+   that wins. If a single legacy id is unaccounted for, nothing is removed. */
+export function findOrphanedWhiteboards() {
+  const out = [];
+  Object.keys(state.whiteboards || {}).forEach(key => {
+    if (!isTabSurface(key)) return;                   // not a tabbed surface — live data
+    const list = state[TAB_SURFACES[key].list];
+    if (!Array.isArray(list) || !list.length) return; // nothing to have migrated into
+
+    const legacy = state.whiteboards[key] || {};
+    const legacyStrokes = legacy.strokes || [];
+    const legacyObjects = legacy.objects || [];
+
+    /* Strokes and notes need different proofs.
+
+       A STROKE is immutable — once drawn it is never edited — so identical
+       content IS proof of the same stroke. That matters because 100 of the
+       227 strokes in this project's own data predate stroke ids entirely;
+       requiring an id would refuse to clean up a board that migrated
+       perfectly, purely because the drawing is old.
+
+       A NOTE is editable, so its content legitimately drifts after
+       migration and only the id can prove identity. A note with no id
+       cannot be proved and therefore blocks removal. */
+    const liveStrokeIds = new Set();
+    const liveStrokeFingerprints = new Set();
+    const liveObjectIds = new Set();
+    const fingerprint = st => JSON.stringify([st.color, st.width, !!st.erase, st.points]);
+    list.forEach(b => {
+      (b.strokes || []).forEach(st => {
+        if (!st) return;
+        if (st.id != null) liveStrokeIds.add(st.id);
+        try { liveStrokeFingerprints.add(fingerprint(st)); } catch (_) {}
+      });
+      (b.objects || []).forEach(o => { if (o && o.id != null) liveObjectIds.add(o.id); });
+    });
+
+    const missingStrokes = legacyStrokes.filter(st => {
+      if (!st) return true;
+      if (st.id != null) return !liveStrokeIds.has(st.id);
+      try { return !liveStrokeFingerprints.has(fingerprint(st)); } catch (_) { return true; }
+    });
+    const missingObjects = legacyObjects.filter(o => o?.id == null || !liveObjectIds.has(o.id));
+
+    out.push({
+      key,
+      kb: Math.round(JSON.stringify(legacy).length / 1024),
+      strokes: legacyStrokes.length,
+      objects: legacyObjects.length,
+      missing: missingStrokes.length + missingObjects.length,
+      safe: missingStrokes.length === 0 && missingObjects.length === 0
+    });
+  });
+  return out;
+}
+
+export function dropOrphanedWhiteboards() {
+  const found = findOrphanedWhiteboards().filter(o => o.safe);
+  let kb = 0;
+  /* Deleting the key locally is not enough. The cloud, and every other
+     device, still holds it — and mergeIncomingWhiteboards unions the two
+     key sets, so "we don't have it, they do" reads as "they added it" and
+     the 607 KB comes straight back on the next sync. That is exactly what
+     happened: a reclaimed 625 KB document grew back to 1,445 KB.
+
+     A deletion has to be recorded as a fact that syncs, not as an absence.
+     This list is part of the state, so it reaches every device, and the
+     merge treats a listed key as deleted no matter who still has a copy. */
+  state.removedWhiteboards = Array.isArray(state.removedWhiteboards) ? state.removedWhiteboards : [];
+  found.forEach(o => {
+    kb += o.kb;
+    delete state.whiteboards[o.key];
+    if (!state.removedWhiteboards.includes(o.key)) state.removedWhiteboards.push(o.key);
+  });
+  return { removed: found.map(o => o.key), kb };
+}
+
 export function resizeWhiteboardIfVisible(boardId) {
   const s = inst(boardId);
   if (s.canvas && s.canvas.offsetParent !== null) sizeCanvas(boardId);
@@ -205,6 +353,12 @@ export function resizeWhiteboardIfVisible(boardId) {
 function sizeCanvas(boardId) {
   const s = inst(boardId);
   if (!s.canvas) return;
+  // Re-measured on every resize so dragging a note lower while fullscreen
+  // grows the board to keep it in view.
+  const area = s.canvas.closest(".wb-canvas-area");
+  if (area && (getFullscreenElement() === area || area.classList.contains("wb-fallback-fullscreen"))) {
+    applyFullscreenRatio(boardId, area);
+  }
   const box = s.canvas.getBoundingClientRect();
   if (box.width === 0 || box.height === 0) return; // still hidden — nothing to size yet
   // Capped rather than using the raw value — very high-resolution phones
@@ -265,10 +419,51 @@ function drawSegment(ctx, p1, p2, scaleBasis, stroke) {
   ctx.restore();
 }
 
+/* Rounded to 4 decimals at capture. These are normalised 0–1 values, so
+   4 decimals is finer than one pixel on a 4K display — visually identical,
+   and the difference in what gets stored is not small:
+
+     {"x":0.4718309859154929,"y":0.2536231884057971}   47 bytes
+     {"x":0.4718,"y":0.2536}                           23 bytes
+
+   Every point of every stroke on every board is in the payload that the
+   whole-state save uploads on each sync, so full float precision was
+   roughly doubling the size of the largest thing in it for no visible
+   gain. Only new points are affected; existing strokes keep whatever
+   precision they were saved with and render the same. */
+/* Ramer-Douglas-Peucker, iterative rather than recursive: a long pen
+   stroke on a tablet can carry several thousand points, and the recursive
+   form overflows the stack on exactly the strokes that most need
+   simplifying. */
+function simplifyStroke(points, eps) {
+  const n = points.length;
+  if (n < 3) return points;
+  const keep = new Uint8Array(n);
+  keep[0] = keep[n - 1] = 1;
+  const stack = [[0, n - 1]];
+  while (stack.length) {
+    const [lo, hi] = stack.pop();
+    if (hi - lo < 2) continue;
+    const a = points[lo], b = points[hi];
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const den = Math.hypot(dx, dy) || 1e-9;
+    let idx = -1, dmax = eps;
+    for (let i = lo + 1; i < hi; i++) {
+      const d = Math.abs(dy * points[i].x - dx * points[i].y + b.x * a.y - b.y * a.x) / den;
+      if (d > dmax) { dmax = d; idx = i; }
+    }
+    if (idx !== -1) { keep[idx] = 1; stack.push([lo, idx], [idx, hi]); }
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(points[i]);
+  return out;
+}
+
 function pointToNorm(canvas, evt) {
   const box = canvas.getBoundingClientRect();
+  const r = n => Math.round(n * 1e4) / 1e4;
   // Both axes divided by width (not height) — see file header.
-  return { x: (evt.clientX - box.left) / box.width, y: (evt.clientY - box.top) / box.width };
+  return { x: r((evt.clientX - box.left) / box.width), y: r((evt.clientY - box.top) / box.width) };
 }
 
 function attachPointerHandlers(boardId, canvas) {
@@ -381,6 +576,23 @@ function onPointerUp(boardId, evt, canvas) {
   const lastStored = s.currentStroke.points[s.currentStroke.points.length - 1];
   if (finalPoint.x !== lastStored.x || finalPoint.y !== lastStored.y) s.currentStroke.points.push(finalPoint);
   if (s.currentStroke.points.length > 1) {
+    /* Simplify before storing, not later.
+
+       The capture filter only rejects points that are physically close to
+       the previous one. It cannot tell that forty points running along a
+       gentle curve describe a shape four points describe identically, so a
+       stroke arrives with roughly five times the points its shape needs —
+       a single short pen stroke costs about 2 KB where 0.4 KB would do.
+       That is why a little drawing moved the sync size so much.
+
+       Ramer-Douglas-Peucker drops any point lying within a tolerance of
+       the line between its neighbours. At an epsilon of roughly one pixel
+       the rendered line is indistinguishable. Doing it here means the
+       saving applies to every stroke from the moment it is drawn, instead
+       of accumulating until someone remembers to run Reclaim space.
+
+       The endpoints are always preserved, so a stroke never shortens. */
+    s.currentStroke.points = simplifyStroke(s.currentStroke.points, 0.0012);
     board(boardId).strokes.push(s.currentStroke);
     persist(); // auto-save on every completed stroke
   }
@@ -428,9 +640,23 @@ export function undoWhiteboardStroke(boardId) {
 export function clearWhiteboardPage(boardId) {
   const b = board(boardId);
   if (!b.strokes.length && !b.objects.length) return;
-  if (!confirm("Clear this whiteboard? This can't be undone.")) return;
+  const noteCount = b.objects.length;
+  if (!confirm(
+    `Clear this whiteboard?\n\n${b.strokes.length} drawing stroke(s) and ${noteCount} sticky note(s) ` +
+    `will be moved to Trash, where you can restore them for 30 days.`
+  )) return;
+  // This used to say "this can't be undone", and it meant it — one click
+  // destroyed every stroke and every sticky note on the board with no way
+  // back. The whole page contents now go to Trash as a single entry, so
+  // restoring puts the board back exactly as it was.
+  moveToTrash("whiteboardPage", {
+    id: uid(), boardId,
+    strokes: structuredClone(b.strokes),
+    objects: structuredClone(b.objects),
+  }, { boardId });
   b.strokes = []; b.objects = [];
   persist(); redraw(boardId); renderObjects(boardId);
+  toast(`Cleared — ${noteCount} note(s) and the drawing are in Trash`);
 }
 
 export function zoomWhiteboardIn(boardId) { setZoom(boardId, Math.min(200, inst(boardId).zoomPct + 25)); }
@@ -443,8 +669,8 @@ function setZoom(boardId, pct) {
   if (outer) outer.style.width = pct + "%";
   const label = document.getElementById(id(boardId, "wbZoomLevel"));
   if (label) label.textContent = pct + "%";
-  if (boardId === "gsi") {
-    const b = activeBrainstormBoard();
+  if (isTabSurface(boardId)) {
+    const b = activeBrainstormBoard(boardId);
     if (b && b.zoom !== pct) { b.zoom = pct; b.updatedAt = Date.now(); persist(); }
   }
   // A real width change, not a CSS transform — the canvas genuinely
@@ -500,10 +726,50 @@ function wireFullscreenListeners(boardId, container) {
     document.addEventListener(evt, () => onFullscreenChanged(boardId, container));
   });
 }
+/* How far down the board its content actually reaches, as a fraction of
+   the board's WIDTH.
+
+   Every coordinate — sticky notes and pen strokes alike — is stored as a
+   fraction of the width, for both axes (see drawStroke: one scale factor
+   for x and y, so drawings keep their proportions). That means a 4:3
+   board can only ever show content down to y = 0.75. Anything placed
+   below that simply falls outside it.
+
+   Out of fullscreen this went unnoticed: the note layer has no clipping,
+   so notes below the board still drew over the page beneath. Going
+   fullscreen clips at the screen edge, so the same notes were suddenly
+   cut in half — which looks like fullscreen breaking the board when it
+   is really fullscreen revealing where the board's edge always was.
+
+   Fullscreen therefore sizes itself to the content instead of to a fixed
+   4:3, so entering it shows everything rather than less. */
+function contentRatio(boardId) {
+  const b = board(boardId);
+  let deepest = 0.75; // never shrink below the normal 4:3 shape
+  (b.objects || []).forEach(o => {
+    if (o.deleted) return;
+    deepest = Math.max(deepest, (o.y || 0) + (o.h || 0));
+  });
+  (b.strokes || []).forEach(st => (st.points || []).forEach(pt => {
+    if (pt && typeof pt.y === "number") deepest = Math.max(deepest, pt.y);
+  }));
+  // A little breathing room below the lowest item, and a ceiling so one
+  // stray note dragged far down can't squash the board to a sliver.
+  return Math.min(3, deepest + 0.04);
+}
+
+function applyFullscreenRatio(boardId, container) {
+  if (!container) return;
+  container.style.setProperty("--wb-ratio", contentRatio(boardId).toFixed(4));
+}
+
 function onFullscreenChanged(boardId, container) {
   const isFull = getFullscreenElement() === container || container.classList.contains("wb-fallback-fullscreen");
   const btn = document.getElementById(id(boardId, "wbFullscreenBtn"));
   if (btn) btn.classList.toggle("on", isFull);
+  // Measured before the browser lays fullscreen out, so the board is the
+  // right shape on the first frame rather than jumping a moment later.
+  applyFullscreenRatio(boardId, container);
   setTimeout(() => sizeCanvas(boardId), 60); // let the browser finish resizing first
 }
 
@@ -587,39 +853,13 @@ const STICKY_HILITE_COLORS = ["#FEF08A","#FCA5A5","#93C5FD","#86EFAC","#D8B4FE",
 // another device via innerHTML — this is the render-time allowlist that
 // makes that safe, independent of what actually produced the HTML
 // (this editor's own toolbar, a stray paste, or old/foreign data).
-const STICKY_ALLOWED_TAGS = new Set(["B","STRONG","I","EM","U","S","STRIKE","SPAN","DIV","P","BR","UL","OL","LI","A","HR","LABEL"]);
-const STICKY_ALLOWED_ATTRS = { SPAN: ["style"], DIV: ["class"], A: ["href","target","rel"], LI: ["class"] };
-const STICKY_ALLOWED_STYLE_PROPS = /^(color|background-color|font-size|font-family|text-align)\s*:/i;
+// Sticky notes had their own allowlist; it now delegates to the shared
+// sanitizer in sanitize.js so notes, journal entries and every other
+// rich field are held to one identical standard rather than two that
+// drift apart. The shared version is the stricter of the two: it also
+// parses inertly via DOMParser and blocks javascript:/data: hrefs.
 function sanitizeStickyHtml(html) {
-  const root = document.createElement("div");
-  root.innerHTML = html || "";
-  (function walk(node) {
-    Array.from(node.childNodes).forEach(child => {
-      if (child.nodeType === 3) return; // plain text — always safe
-      if (child.nodeType !== 1) { node.removeChild(child); return; } // comments etc.
-      if (!STICKY_ALLOWED_TAGS.has(child.tagName)) {
-        while (child.firstChild) node.insertBefore(child.firstChild, child); // unwrap, keep the content
-        node.removeChild(child);
-        return;
-      }
-      const allowedAttrs = STICKY_ALLOWED_ATTRS[child.tagName] || [];
-      Array.from(child.attributes).forEach(attr => {
-        if (!allowedAttrs.includes(attr.name.toLowerCase())) child.removeAttribute(attr.name);
-      });
-      if (child.tagName === "SPAN" && child.hasAttribute("style")) {
-        const safe = child.getAttribute("style").split(";").map(s => s.trim())
-          .filter(s => STICKY_ALLOWED_STYLE_PROPS.test(s)).join(";");
-        if (safe) child.setAttribute("style", safe); else child.removeAttribute("style");
-      }
-      if (child.tagName === "A") {
-        const href = child.getAttribute("href") || "";
-        if (!/^https?:\/\//i.test(href)) child.removeAttribute("href");
-        else { child.setAttribute("target", "_blank"); child.setAttribute("rel", "noopener noreferrer"); }
-      }
-      walk(child);
-    });
-  })(root);
-  return root.innerHTML;
+  return sanitizeHtml(html);
 }
 // Reads a note's rich content, migrating a pre-rich-text note (plain
 // o.text only) into o.html exactly once. Newlines become <br> so
@@ -673,6 +913,22 @@ function renderObjects(boardId) {
   const s = inst(boardId);
   if (!s.layer || !s.canvas) return;
   const w = s.canvas.width / s.dpr; // same basis as strokes
+
+  /* Text scales with the board, exactly as the note's box already does.
+
+     A note's x/y/w/h are fractions of the board width, so the BOX grows
+     and shrinks with the view. The text inside it was a fixed 13px, so it
+     did not — which meant the same note held roughly 21 characters per
+     line in the normal view and 48 in fullscreen. Its content genuinely
+     reflowed depending on where you looked at it, so a note that fitted
+     perfectly on one screen was clipped on the other, and switching tabs
+     or entering fullscreen appeared to truncate text at random.
+
+     Tying the font to the board width makes a note's contents identical
+     everywhere: same wrapping, same number of lines, same fit. 1000px is
+     an arbitrary reference width at which the text renders at its natural
+     13px; every other width scales proportionally. */
+  if (s.layer) s.layer.style.setProperty("--wb-text-scale", (w / 1000).toFixed(4));
   const objs = board(boardId).objects.filter(o => !o.deleted); // tombstones stay in state for sync, never in the DOM
 
   // Reconcile against the existing DOM instead of the previous
@@ -705,11 +961,21 @@ function renderObjects(boardId) {
       const textEl = el.querySelector(".wb-sticky-text");
       if (textEl && document.activeElement !== textEl) {
         const safeHtml = sanitizeStickyHtml(getStickyHtml(o));
-        if (textEl.innerHTML !== safeHtml) textEl.innerHTML = safeHtml; // never touch the note currently being edited
+        if (textEl.innerHTML !== safeHtml) {
+          textEl.innerHTML = safeHtml; // never touch the note currently being edited
+          /* A note whose text is taller than its box scrolls internally.
+             While editing, the browser scrolls to keep the caret visible,
+             and that scroll position survives the re-render — so the note
+             is left showing its middle with the first lines hidden above,
+             which reads as the text having been truncated. Reset to the
+             top whenever the content is replaced and nobody is typing. */
+          textEl.scrollTop = 0;
+        }
       }
       el.querySelectorAll(".wb-sticky-color").forEach(b => b.classList.toggle("on", b.dataset.color === o.color));
     }
     el.classList.toggle("selected", o.id === selectedStickyId);
+    markStickyOverflow(el);
   });
 
   // Only notes that are gone (deleted, or dropped entirely) still need
@@ -970,6 +1236,26 @@ export function deleteStickyNotePermanently(boardId, objId) {
   toast("Deleted permanently");
 }
 
+/* Flags a note whose text doesn't fit, so it can show that there is more
+   to read rather than simply ending mid-sentence. Measured after layout,
+   and cheap — a single scrollHeight read per note. */
+function markStickyOverflow(el) {
+  const t = el?.querySelector(".wb-sticky-text");
+  if (!t) return;
+  requestAnimationFrame(() => {
+    /* clientHeight is 0 until the element has actually been laid out, and
+       a freshly inserted note is measured before that happens — which made
+       "scrollHeight > clientHeight" true for every note on the board,
+       including empty ones. Requiring a real measured height, and a
+       tolerance wider than a rounding error, keeps the marker for notes
+       that genuinely have more text than fits. */
+    if (!t.clientHeight) return;
+    const clipped = t.scrollHeight > t.clientHeight + 6;
+    el.classList.toggle("wb-sticky-clipped", clipped);
+  });
+}
+
+
 function stickyHtml(o, w) {
   const px = o.x * w, py = o.y * w, pw = o.w * w, ph = o.h * w;
   const selected = o.id === selectedStickyId;
@@ -1047,6 +1333,30 @@ function closeAllStickyColorPops() {
 }
 
 function attachStickyHandlers(boardId, objId, canvasWidth) {
+  /* The board width passed in is the one measured when this note's
+     element was first created — and that is not safe to keep using.
+
+     A note's x/y/w/h are stored as fractions of the board width, so every
+     drag and resize converts through that number. If the board was
+     measured while its page was hidden, or the note was created before
+     the page was ever shown, the captured value is wrong and stays wrong
+     for the life of the element: renderObjects reconciles existing nodes
+     rather than rebuilding them, so these handlers are never re-attached
+     with a corrected width. Zoom has the same effect — it changes the
+     canvas width, but a note created before the zoom kept the old one.
+
+     The symptom is a resize that fights back: the pointer moves one
+     distance and the note changes by another, or clamps early against
+     limits computed from the wrong width.
+
+     Reading the width at pointerdown instead fixes both causes. It is
+     read once per gesture, not per move, so a resize still tracks
+     linearly with the pointer. */
+  const stickyInst = inst(boardId);
+  const boardWidth = () => {
+    const live = stickyInst.canvas ? stickyInst.canvas.width / stickyInst.dpr : 0;
+    return live > 0 ? live : (canvasWidth || 1); // fall back only if genuinely unmeasurable
+  };
   const el = document.querySelector(`#${id(boardId, "wbObjLayer")} [data-obj-id="${objId}"]`);
   if (!el) return;
   const getObj = () => board(boardId).objects.find(o => o.id === objId);
@@ -1067,7 +1377,20 @@ function attachStickyHandlers(boardId, objId, canvasWidth) {
   // paste, handled separately below.
   const textEl = el.querySelector(".wb-sticky-text");
   textEl.addEventListener("pointerdown", (evt) => evt.stopPropagation()); // typing shouldn't start a drag
-  const saveHtml = () => { const o = getObj(); if (o) { o.html = textEl.innerHTML; o.updatedAt = Date.now(); persist(); } };
+  // Preview cards are built from the link each time, never typed, so they
+  // are stripped before saving. Storing them would embed a stale copy of
+  // someone else's page title in the note and stack a fresh card on top
+  // of it every time the note was reopened.
+  const saveHtml = () => {
+    const o = getObj();
+    if (o) { o.html = stripPreviewCards(textEl.innerHTML); o.updatedAt = Date.now(); persist(); }
+  };
+
+  // Fetching happens in the background; the note is usable meanwhile and
+  // cards appear as they arrive. Failures are silent by design — a link
+  // with no metadata just stays a plain link.
+  const refreshLinkPreviews = () => { decorateLinks(textEl); };
+  refreshLinkPreviews();
 
   // execCommand acts on the current selection, and clicking a toolbar
   // button/color-swatch would normally move focus away from the note
@@ -1231,8 +1554,110 @@ function attachStickyHandlers(boardId, objId, canvasWidth) {
   // state instead of placing a text cursor inside it) and toggled via
   // the delegated click handler on textEl below.
   fmtToolbar.querySelector(".wb-sfmt-checklist").addEventListener("pointerdown", (evt) => evt.preventDefault());
+  /* The line the caret is on, rather than the note as a whole. Used to
+     turn *that* line into a checkbox row instead of creating a new one. */
+  function caretLineBlock() {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const n = sel.anchorNode;
+    const e = n ? (n.nodeType === 1 ? n : n.parentElement) : null;
+    if (!e || !textEl.contains(e)) return null;
+    const block = e.closest("div,p,li,h1,h2,h3,h4,blockquote");
+    return block && block !== textEl && textEl.contains(block) ? block : null;
+  }
+  function caretAfter(node) {
+    const sel = window.getSelection();
+    const r = document.createRange();
+    if (node.nodeType === 3) r.setStart(node, node.length); else r.setStartAfter(node);
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    textEl.focus();
+    saveRange();
+  }
+
   fmtToolbar.querySelector(".wb-sfmt-checklist").addEventListener("click", () => {
-    document.execCommand("insertHTML", false, '<div class="wb-check-item"><span class="wb-check-box" contenteditable="false" data-checked="false">☐</span>\u00A0</div>');
+    /* This used to run execCommand("insertHTML") with a <div>. Two things
+       went wrong with that, and they're the two complaints about it:
+
+       • Inserting a block element splits the line the caret is on, so with
+         the caret at the start of a line the checkbox landed on a new line
+         ABOVE the text it was meant to mark.
+       • After the insert the caret ends up after the whole inserted block,
+         not inside it, so typing continued on the next line rather than
+         next to the checkbox.
+
+       Both go away by not inserting a block at all: the line the caret is
+       already on is turned into a checkbox row, and the caret is then
+       placed explicitly after the spacer that follows the box. A caret
+       cannot sit "inside" a contenteditable=false element, so that spacer
+       is what makes a typing position next to the box exist at all. */
+    restoreRange();
+    const existing = (() => {
+      const sel = window.getSelection();
+      const n = sel && sel.rangeCount ? sel.anchorNode : null;
+      const e = n ? (n.nodeType === 1 ? n : n.parentElement) : null;
+      return e && textEl.contains(e) ? e.closest(".wb-check-item") : null;
+    })();
+
+    if (existing) {
+      const box = existing.querySelector(".wb-check-box");
+      if (box) box.remove();
+      const first = existing.firstChild;
+      if (first && first.nodeType === 3) first.nodeValue = first.nodeValue.replace(/^[\s\u00A0]+/, "");
+      existing.classList.remove("wb-check-item", "done");
+      if (!existing.getAttribute("class")) existing.removeAttribute("class");
+      const sel = window.getSelection();
+      const r = document.createRange();
+      r.setStart(existing, 0); r.collapse(true);
+      sel.removeAllRanges(); sel.addRange(r);
+      textEl.focus();
+    } else {
+      const box = document.createElement("span");
+      box.className = "wb-check-box";
+      box.setAttribute("contenteditable", "false");
+      box.setAttribute("data-checked", "false");
+      box.textContent = "☐";
+      const spacer = document.createTextNode("\u00A0");
+      const line = caretLineBlock();
+      /* Where the caret should end up depends on whether the line already
+         has words on it. On an empty line the box is being added so
+         something can be typed next to it, so that's where the caret
+         goes. On a line that already reads "Reports received from ER",
+         yanking the caret to the front would be the button moving the
+         cursor out from under the person — the original position is kept
+         instead, and it stays valid because nothing is inserted after it. */
+      const lineHadText = line ? line.textContent.replace(/[\s\u00A0]/g, "") !== "" : false;
+      const keep = (() => {
+        const sel = window.getSelection();
+        return lineHadText && sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+      })();
+      if (line) {
+        // Mark the existing line — its text stays put, nothing new is created.
+        line.classList.add("wb-check-item");
+        line.insertBefore(spacer, line.firstChild);
+        line.insertBefore(box, line.firstChild);
+        if (keep) {
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(keep);
+          textEl.focus();
+          saveRange();
+          saveHtml();
+          return;
+        }
+      } else {
+        // Text typed straight into the note with no wrapping element yet.
+        const div = document.createElement("div");
+        div.className = "wb-check-item";
+        div.appendChild(box);
+        div.appendChild(spacer);
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount) { const r = sel.getRangeAt(0); r.collapse(true); r.insertNode(div); }
+        else textEl.appendChild(div);
+      }
+      caretAfter(spacer);
+    }
     saveHtml();
   });
   const insertLink = () => {
@@ -1243,6 +1668,7 @@ function attachStickyHandlers(boardId, objId, canvasWidth) {
     const sel = window.getSelection();
     if (!sel.rangeCount || sel.isCollapsed) {
       document.execCommand("insertHTML", false, `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">🔗 Open link</a>`);
+      refreshLinkPreviews();
     } else {
       document.execCommand("createLink", false, url);
     }
@@ -1307,9 +1733,159 @@ function attachStickyHandlers(boardId, objId, canvasWidth) {
     saveHtml();
   });
 
+  /* ---------- removing a checkbox or an empty bullet ----------
+     Neither can be deleted with Backspace on its own, for two separate
+     browser reasons:
+
+     • The checkbox is a contenteditable="false" span. Backspace beside a
+       non-editable inline element is left to the browser, and browsers
+       either ignore it or require selecting the element first — so the
+       key appears to do nothing at all.
+     • An empty list item has no character in front of the caret to
+       remove, so Backspace has nothing to act on and the bullet stays.
+
+     Both are handled explicitly below. Backspace is only intercepted
+     when it would otherwise do nothing; in every other position it is
+     left alone so normal typing and deleting are unaffected. */
+  const elementAt = (node) => node ? (node.nodeType === 1 ? node : node.parentElement) : null;
+
+  // Text between the start of `container` and the caret, ignoring the
+  // checkbox itself and whitespace — i.e. "is the caret effectively at
+  // the beginning of this line?"
+  function nothingBeforeCaret(container, sel) {
+    const r = sel.getRangeAt(0).cloneRange();
+    r.selectNodeContents(container);
+    try { r.setEnd(sel.anchorNode, sel.anchorOffset); }
+    catch (e) { return false; } // caret isn't inside this container after all
+    const holder = document.createElement("div");
+    holder.appendChild(r.cloneContents());
+    holder.querySelectorAll(".wb-check-box").forEach(b => b.remove());
+    return holder.textContent.replace(/[\s\u00A0]/g, "") === "";
+  }
+
+  // Turns a checkbox row back into an ordinary line, keeping whatever was
+  // typed on it. Deleting the row's text along with the box would be the
+  // easier implementation and the wrong behaviour.
+  function removeCheckbox(item) {
+    const box = item.querySelector(".wb-check-box");
+    if (box) box.remove();
+    const first = item.firstChild;
+    if (first && first.nodeType === 3) {
+      first.nodeValue = first.nodeValue.replace(/^[\s\u00A0]+/, ""); // the spacer that followed the box
+    }
+    item.classList.remove("wb-check-item", "done");
+    if (!item.getAttribute("class")) item.removeAttribute("class");
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.setStart(item, 0);
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
+
+  /* Enter on a checkbox row.
+
+     Left to the browser this does the wrong thing, and the reason is the
+     layout: .wb-check-item is a flex row so the box and the text sit
+     side by side and wrapped text lines up under itself. Pressing Enter
+     splits the line by inserting a new element INSIDE that row — and a
+     new child of a flex row is laid out beside its siblings, not below
+     them. So the caret appears to jump sideways, which reads as a tab.
+
+     Handling it here also lets the key do the more useful thing. On a row
+     with text, Enter starts another checkbox row, the way a checklist
+     behaves everywhere else. On an empty one it removes the checkbox and
+     returns the line to normal text, which is the way out of the list —
+     without that, a checklist would be a one-way door. Shift+Enter is
+     left alone so a soft line break inside one item is still possible. */
+  function handleEnterInCheckItem(evt) {
+    if (evt.shiftKey) return false;
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount || !sel.isCollapsed) return false;
+    const el = elementAt(sel.anchorNode);
+    if (!el || !textEl.contains(el)) return false;
+    const item = el.closest(".wb-check-item");
+    if (!item) return false;
+
+    evt.preventDefault();
+
+    /* "Empty" means empty of *typed* text. item.textContent includes the
+       box's own ☐ glyph, so measuring the row directly would find every
+       row non-empty and the way out of the list would never trigger. */
+    const typed = (() => {
+      const clone = item.cloneNode(true);
+      clone.querySelectorAll(".wb-check-box").forEach(b => b.remove());
+      return clone.textContent.replace(/[\s\u00A0]/g, "");
+    })();
+    if (typed === "") {
+      removeCheckbox(item); // nothing written on this row — step out of the list
+      saveHtml();
+      return true;
+    }
+
+    // Whatever sits after the caret moves down to the new row, so Enter
+    // in the middle of a line splits it rather than discarding the tail.
+    const range = sel.getRangeAt(0);
+    const tailRange = range.cloneRange();
+    tailRange.selectNodeContents(item);
+    tailRange.setStart(range.endContainer, range.endOffset);
+    const tail = tailRange.extractContents();
+    // If the caret was somehow before the box, the box would travel with
+    // the tail and the row would end up with two.
+    tail.querySelectorAll(".wb-check-box").forEach(b => b.remove());
+
+    const next = document.createElement("div");
+    next.className = "wb-check-item";
+    const box = document.createElement("span");
+    box.className = "wb-check-box";
+    box.setAttribute("contenteditable", "false");
+    box.setAttribute("data-checked", "false");
+    box.textContent = "☐";
+    const spacer = document.createTextNode("\u00A0");
+    next.appendChild(box);
+    next.appendChild(spacer);
+    next.appendChild(tail);
+    item.parentNode.insertBefore(next, item.nextSibling);
+    caretAfter(spacer);
+    saveHtml();
+    return true;
+  }
+
+  function handleBackspace(evt) {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount || !sel.isCollapsed) return false; // a real selection deletes normally
+    const el = elementAt(sel.anchorNode);
+    if (!el || !textEl.contains(el)) return false;
+
+    const item = el.closest(".wb-check-item");
+    if (item && nothingBeforeCaret(item, sel)) {
+      evt.preventDefault();
+      removeCheckbox(item);
+      saveHtml();
+      return true;
+    }
+    const li = el.closest("li");
+    if (li && li.textContent.replace(/[\s\u00A0]/g, "") === "" && !li.querySelector(".wb-check-box")) {
+      evt.preventDefault();
+      // Toggling the same list command off is what removes the bullet and
+      // returns the line to normal flow.
+      const ordered = li.parentElement && li.parentElement.tagName === "OL";
+      document.execCommand(ordered ? "insertOrderedList" : "insertUnorderedList");
+      saveHtml();
+      return true;
+    }
+    return false;
+  }
+
   textEl.addEventListener("keydown", (evt) => {
     const mod = evt.ctrlKey || evt.metaKey;
     const k = evt.key.toLowerCase();
+    if (evt.key === "Enter" && !mod) {
+      if (handleEnterInCheckItem(evt)) return;
+    }
+    if ((evt.key === "Backspace" || evt.key === "Delete") && !mod) {
+      if (handleBackspace(evt)) return;
+    }
     if (mod && k === "b") { evt.preventDefault(); document.execCommand("bold"); saveHtml(); updateActiveStates(); }
     else if (mod && k === "i") { evt.preventDefault(); document.execCommand("italic"); saveHtml(); updateActiveStates(); }
     else if (mod && k === "u") { evt.preventDefault(); document.execCommand("underline"); saveHtml(); updateActiveStates(); }
@@ -1321,7 +1897,13 @@ function attachStickyHandlers(boardId, objId, canvasWidth) {
   });
 
   textEl.addEventListener("input", saveHtml);
-  textEl.addEventListener("blur", () => { autoLinkOnBlur(); saveHtml(); });
+  textEl.addEventListener("blur", () => {
+    autoLinkOnBlur(); saveHtml(); refreshLinkPreviews();
+    /* No auto-fit here any more. Growing a note to fit its text looked
+       right in whichever view it was measured in and wrong everywhere
+       else — see the note on --wb-text-scale in renderObjects. Scaling the
+       text with the board removes the need for it entirely. */
+  });
   const openStickyLink = (evt) => {
     const a = evt.target.closest("a");
     if (a && a.href) { evt.preventDefault(); evt.stopPropagation(); window.open(a.href, "_blank", "noopener,noreferrer"); }
@@ -1338,13 +1920,14 @@ function attachStickyHandlers(boardId, objId, canvasWidth) {
     document.querySelectorAll(".wb-sticky.selected").forEach(other => { if (other !== el) other.classList.remove("selected"); });
     try { dragHandle.setPointerCapture(evt.pointerId); } catch (e) { /* rare — harmless to skip */ }
     const startX = evt.clientX, startY = evt.clientY;
-    const o = getObj(); const startLeft = o.x * canvasWidth, startTop = o.y * canvasWidth;
+    const cw = boardWidth(); // measured now, not when the note was built
+    const o = getObj(); const startLeft = o.x * cw, startTop = o.y * cw;
     const onMove = (mv) => {
       mv.preventDefault(); // finger dragging the handle shouldn't also scroll the page
-      const nx = (startLeft + (mv.clientX - startX)) / canvasWidth;
-      const ny = (startTop + (mv.clientY - startY)) / canvasWidth;
-      el.style.left = (nx * canvasWidth) + "px";
-      el.style.top = (ny * canvasWidth) + "px";
+      const nx = (startLeft + (mv.clientX - startX)) / cw;
+      const ny = (startTop + (mv.clientY - startY)) / cw;
+      el.style.left = (nx * cw) + "px";
+      el.style.top = (ny * cw) + "px";
       o.x = Math.max(0, nx); o.y = Math.max(0, ny);
       renderConnectors(boardId);
     };
@@ -1368,13 +1951,14 @@ function attachStickyHandlers(boardId, objId, canvasWidth) {
     document.querySelectorAll(".wb-sticky.selected").forEach(other => { if (other !== el) other.classList.remove("selected"); });
     try { resizeHandle.setPointerCapture(evt.pointerId); } catch (e) { /* rare — harmless to skip */ }
     const startX = evt.clientX, startY = evt.clientY;
-    const o = getObj(); const startW = o.w * canvasWidth, startH = o.h * canvasWidth;
+    const cw = boardWidth(); // measured now, not when the note was built
+    const o = getObj(); const startW = o.w * cw, startH = o.h * cw;
     const onMove = (mv) => {
       mv.preventDefault(); // finger dragging the handle shouldn't also scroll the page
-      const nw = Math.min(STICKY_MAX * canvasWidth, Math.max(STICKY_MIN * canvasWidth, startW + (mv.clientX - startX)));
-      const nh = Math.min(STICKY_MAX * canvasWidth, Math.max(STICKY_MIN * canvasWidth, startH + (mv.clientY - startY)));
+      const nw = Math.min(STICKY_MAX * cw, Math.max(STICKY_MIN * cw, startW + (mv.clientX - startX)));
+      const nh = Math.min(STICKY_MAX * cw, Math.max(STICKY_MIN * cw, startH + (mv.clientY - startY)));
       el.style.width = nw + "px"; el.style.height = nh + "px";
-      o.w = nw / canvasWidth; o.h = nh / canvasWidth;
+      o.w = nw / cw; o.h = nh / cw;
       renderConnectors(boardId);
     };
     const onUp = () => {
@@ -1468,38 +2052,48 @@ document.addEventListener("pointerdown", (evt) => {
    a single-step "undo last stroke," does) — not fabricated here.
    ================================================================ */
 let renamingTabId = null;
+/* One archive modal serves both boards, so it has to remember which one
+   opened it — otherwise Restore would put a Day Of tab back onto the GSI
+   board, where it would appear to have vanished. */
+let archiveSurface = "gsi";
 let openTabMenuId = null;
 
-function nextUntitledName() {
-  const taken = new Set((state.brainstormBoards || []).filter(b => !b.deleted).map(b => b.name));
+function nextUntitledName(surface) {
+  const taken = new Set(tabList(surface).filter(b => !b.deleted).map(b => b.name));
   if (!taken.has("Untitled")) return "Untitled";
   let n = 2;
   while (taken.has(`Untitled ${n}`)) n++;
   return `Untitled ${n}`;
 }
 
-export function addBrainstormBoard() {
-  if (!state.brainstormBoards) state.brainstormBoards = [];
+export function addBrainstormBoard(surface = "gsi") {
   const obj = {
-    id: "bb_" + uid(), name: nextUntitledName(), archived: false,
+    id: TAB_SURFACES[surface].prefix + uid(), name: nextUntitledName(surface), archived: false,
     strokes: [], objects: [], zoom: 100, pan: { x: 0, y: 0 },
     createdAt: Date.now(), updatedAt: Date.now()
   };
-  state.brainstormBoards.push(obj);
-  switchBrainstormBoard(obj.id);
+  tabList(surface).push(obj);
+  switchBrainstormBoard(obj.id, surface);
 }
 
-export function switchBrainstormBoard(tabId) {
-  const b = (state.brainstormBoards || []).find(x => x.id === tabId && !x.deleted);
+export function switchBrainstormBoard(tabId, surface = "gsi") {
+  const b = tabList(surface).find(x => x.id === tabId && !x.deleted);
   if (!b) return;
-  state.activeBrainstormBoard = tabId;
+  state[TAB_SURFACES[surface].active] = tabId;
   selectedStickyId = null; // a note selected on the previous tab shouldn't carry over
+  /* Notes are reconciled against the existing DOM rather than rebuilt, so
+     an element can be reused for a note that happens to share an id across
+     tabs — carrying its scroll position with it and showing the new note
+     from the middle. Clearing here means every tab opens at the top of
+     each note. */
+  const layer = inst(surface).layer;
+  if (layer) layer.querySelectorAll(".wb-sticky-text").forEach(t => { t.scrollTop = 0; });
   persist(false); // which tab is active is local UI state, not a content edit — see persist()'s own note on this distinction
-  renderBrainstormTabs();
-  setZoom("gsi", b.zoom || 100); // also runs sizeCanvas, which repaints strokes + sticky notes from the newly active board
+  renderBrainstormTabs(surface);
+  setZoom(surface, b.zoom || 100); // also runs sizeCanvas, which repaints strokes + sticky notes from the newly active board
 }
 
-function startRenameBrainstormTab(tabId) {
+function startRenameBrainstormTab(tabId, surface = "gsi") {
   closeBrainstormTabMenu();
   const nameEl = document.querySelector(`.wb-tab-name[data-tab-id="${tabId}"]`);
   if (!nameEl) return;
@@ -1517,13 +2111,13 @@ function startRenameBrainstormTab(tabId) {
     nameEl.removeEventListener("keydown", onKeydown);
     nameEl.removeEventListener("blur", onBlur);
     nameEl.contentEditable = "false";
-    const b = (state.brainstormBoards || []).find(x => x.id === tabId);
+    const b = tabList(surface).find(x => x.id === tabId);
     if (commit && b) {
       const v = nameEl.textContent.trim();
       if (v) { b.name = v; b.updatedAt = Date.now(); persist(); }
     }
     renamingTabId = null;
-    renderBrainstormTabs();
+    renderBrainstormTabs(surface);
   };
   const onKeydown = (evt) => {
     if (evt.key === "Enter") { evt.preventDefault(); finish(true); }
@@ -1534,21 +2128,125 @@ function startRenameBrainstormTab(tabId) {
   nameEl.addEventListener("blur", onBlur);
 }
 
-function toggleBrainstormTabMenu(tabId) {
-  openTabMenuId = openTabMenuId === tabId ? null : tabId;
-  document.querySelectorAll(".wb-tab-menu").forEach(m => m.classList.toggle("open", m.dataset.tabId === openTabMenuId));
+/* THE TAB ⋮ FLYOUT LIVES ON <body>, NOT INSIDE THE TAB.
+
+   As a child of .wb-tab it was at the mercy of every ancestor between it
+   and the page. .wb-tabs is a horizontal scroller (overflow-x:auto), and
+   per spec scrolling one axis clips the other — overflow-y computes to
+   auto, not visible. Above that, .card carries both backdrop-filter and
+   container-type:inline-size, and each of those establishes a containing
+   block for fixed-position descendants, so even position:fixed would have
+   stayed trapped inside the card.
+
+   Chasing which ancestor was responsible is the wrong fight, because the
+   answer changes with any future styling of the card or the tab strip.
+   Appending the flyout to <body> and positioning it from the button's
+   viewport rect ends the whole class of problem: no ancestor overflow,
+   stacking context, filter or containment can reach it.
+
+   It is also then rebuild-proof. renderBrainstormTabs() replaces the tab
+   strip's innerHTML on every render; a menu parked inside a tab was
+   destroyed mid-interaction by any state change. */
+
+const TAB_MENU_ACTIONS = [
+  { action: "rename",    label: "Rename" },
+  { action: "share",     label: "Copy link to this board" },
+  { action: "duplicate", label: "Duplicate" },
+  { action: "archive",   label: "Archive" },
+  { action: "delete",    label: "Delete", danger: true },
+];
+
+let tabFlyoutEl = null;
+let tabFlyoutCtx = null;
+
+function tabFlyout() {
+  if (tabFlyoutEl) return tabFlyoutEl;
+  tabFlyoutEl = document.createElement("div");
+  tabFlyoutEl.className = "wb-tab-menu";
+  tabFlyoutEl.setAttribute("role", "menu");
+  tabFlyoutEl.innerHTML = TAB_MENU_ACTIONS.map(a =>
+    `<button role="menuitem" ${a.danger ? 'class="danger"' : ""} data-action="${a.action}">${a.label}</button>`).join("");
+  tabFlyoutEl.addEventListener("click", (evt) => {
+    const btn = evt.target.closest("button[data-action]");
+    if (!btn || !tabFlyoutCtx) return;
+    evt.stopPropagation();
+    const { tabId, surface } = tabFlyoutCtx;
+    closeBrainstormTabMenu();
+    const action = btn.dataset.action;
+    if (action === "rename") startRenameBrainstormTab(tabId, surface);
+    else if (action === "share") shareBrainstormBoard(tabId, surface);
+    else if (action === "duplicate") duplicateBrainstormBoard(tabId, surface);
+    else if (action === "archive") archiveBrainstormBoard(tabId, surface);
+    else if (action === "delete") deleteBrainstormBoardFromTabBar(tabId, surface);
+  });
+  document.body.appendChild(tabFlyoutEl);
+  return tabFlyoutEl;
 }
+
+/* Right-aligned under the ⋮ button, then pulled back inside the viewport.
+   The last tab in a scrolled strip sits hard against the right edge, and
+   on a phone the menu is wider than the space left beside it — without
+   the clamp it would render off-screen, which looks identical to the bug
+   this replaced. Flips above the button when there is no room below. */
+function positionTabFlyout(btn) {
+  const m = tabFlyout();
+  const r = btn.getBoundingClientRect();
+  const pad = 8;
+  m.style.visibility = "hidden";
+  m.classList.add("open");
+  const mw = m.offsetWidth, mh = m.offsetHeight;
+
+  let left = r.right - mw;
+  left = Math.min(left, window.innerWidth - mw - pad);
+  left = Math.max(pad, left);
+
+  let top = r.bottom + 4;
+  if (top + mh > window.innerHeight - pad) {
+    const above = r.top - 4 - mh;
+    top = above >= pad ? above : Math.max(pad, window.innerHeight - mh - pad);
+  }
+  m.style.left = left + "px";
+  m.style.top = top + "px";
+  m.style.visibility = "";
+}
+
+function toggleBrainstormTabMenu(tabId, surface = "gsi", btn = null) {
+  if (openTabMenuId === tabId) { closeBrainstormTabMenu(); return; }
+  openTabMenuId = tabId;
+  tabFlyoutCtx = { tabId, surface };
+  const anchor = btn || document.querySelector(`.wb-tab-menu-btn[data-tab-id="${tabId}"]`);
+  if (!anchor) { closeBrainstormTabMenu(); return; }
+  positionTabFlyout(anchor);
+}
+
 function closeBrainstormTabMenu() {
   openTabMenuId = null;
-  document.querySelectorAll(".wb-tab-menu.open").forEach(m => m.classList.remove("open"));
+  tabFlyoutCtx = null;
+  tabFlyoutEl?.classList.remove("open");
 }
+
+/* Scrolling or resizing moves the button out from under a fixed flyout,
+   so it closes rather than hovering somewhere meaningless. Capture phase
+   catches scrolls inside the tab strip, not just the window. */
+window.addEventListener("scroll", () => { if (openTabMenuId) closeBrainstormTabMenu(); }, true);
+window.addEventListener("resize", () => { if (openTabMenuId) closeBrainstormTabMenu(); });
+document.addEventListener("keydown", (evt) => { if (evt.key === "Escape" && openTabMenuId) closeBrainstormTabMenu(); });
+
 document.addEventListener("pointerdown", (evt) => {
   if (evt.target.closest(".wb-tab-menu") || evt.target.closest(".wb-tab-menu-btn")) return;
   if (openTabMenuId) closeBrainstormTabMenu();
 });
 
-export function duplicateBrainstormBoard(tabId) {
-  const src = (state.brainstormBoards || []).find(x => x.id === tabId && !x.deleted);
+/* Hands the board's id, name and surface to the share module. Only the id
+   travels in the link — the board itself is never copied anywhere, which
+   is what keeps the link private to this account. */
+export function shareBrainstormBoard(tabId, surface) {
+  const tab = tabList(surface).find(b => b.id === tabId);
+  openShareBoardDialog(tabId, tab ? tab.name : "Board", surface);
+}
+
+export function duplicateBrainstormBoard(tabId, surface = "gsi") {
+  const src = tabList(surface).find(x => x.id === tabId && !x.deleted);
   if (!src) return;
   const clone = {
     id: "bb_" + uid(), name: src.name + " copy", archived: false,
@@ -1562,21 +2260,21 @@ export function duplicateBrainstormBoard(tabId) {
     pan: src.pan ? { ...src.pan } : { x: 0, y: 0 },
     createdAt: Date.now(), updatedAt: Date.now()
   };
-  state.brainstormBoards.push(clone);
+  tabList(surface).push(clone);
   switchBrainstormBoard(clone.id);
   toast(`Duplicated "${src.name}"`);
 }
 
-export function archiveBrainstormBoard(tabId) {
-  const boards = state.brainstormBoards || [];
+export function archiveBrainstormBoard(tabId, surface = "gsi") {
+  const boards = tabList(surface) || [];
   const b = boards.find(x => x.id === tabId && !x.deleted);
   if (!b) return;
   const remaining = boards.filter(x => x.id !== tabId && !x.archived && !x.deleted);
   if (!remaining.length) { toast("Can't archive the only open tab — add another one first"); return; }
   b.archived = true; b.updatedAt = Date.now();
-  const wasActive = state.activeBrainstormBoard === tabId;
+  const wasActive = state[TAB_SURFACES[surface].active] === tabId;
   persist();
-  if (wasActive) switchBrainstormBoard(remaining[0].id); else renderBrainstormTabs();
+  if (wasActive) switchBrainstormBoard(remaining[0].id); else renderBrainstormTabs(surface);
   toast(`Archived "${b.name}"`);
 }
 
@@ -1586,47 +2284,48 @@ export function archiveBrainstormBoard(tabId) {
 // confirmation first, since "Delete" reads as more final to whoever's
 // using it. Truly permanent removal only happens from the Archived
 // Boards manager's own "Delete Permanently", below.
-export function deleteBrainstormBoardFromTabBar(tabId) {
-  const b = (state.brainstormBoards || []).find(x => x.id === tabId && !x.deleted);
+export function deleteBrainstormBoardFromTabBar(tabId, surface = "gsi") {
+  const b = tabList(surface).find(x => x.id === tabId && !x.deleted);
   if (!b) return;
   if (!confirm(`Delete "${b.name}"? It moves to Archived Boards, where you can restore it or delete it permanently.`)) return;
   archiveBrainstormBoard(tabId);
 }
 
-export function openBrainstormArchive() {
+export function openBrainstormArchive(surface = "gsi") {
+  archiveSurface = surface;
   const modal = document.getElementById("wbArchiveModalBg");
   if (!modal) return;
   modal.classList.add("open");
   renderBrainstormArchiveList();
 }
-export function closeBrainstormArchive() {
+export function closeBrainstormArchive(surface = "gsi") {
   const modal = document.getElementById("wbArchiveModalBg");
   if (modal) modal.classList.remove("open");
 }
 function renderBrainstormArchiveList() {
   const box = document.getElementById("wbArchiveList");
   if (!box) return;
-  const archived = (state.brainstormBoards || []).filter(b => b.archived && !b.deleted);
+  const archived = tabList(surface).filter(b => b.archived && !b.deleted);
   box.innerHTML = archived.map(b => `
     <div class="gsi-archive-row">
       <span class="gsi-archive-text">${esc(b.name)}</span>
       <div class="gsi-archive-actions">
-        <button class="gsi-archive-restore" onclick="restoreBrainstormBoard('${b.id}')">↺ Restore</button>
-        <button class="gsi-archive-remove" onclick="deleteBrainstormBoardPermanently('${b.id}')" title="Delete permanently">✕</button>
+        <button class="gsi-archive-restore" onclick="restoreBrainstormBoard('${b.id}','${archiveSurface}')">↺ Restore</button>
+        <button class="gsi-archive-remove" onclick="deleteBrainstormBoardPermanently('${b.id}','${archiveSurface}')" title="Delete permanently">✕</button>
       </div>
     </div>`).join("") || `<p class="hint" style="padding:12px 0">No archived boards — boards you archive from a tab's ⋮ menu will appear here.</p>`;
 }
-export function restoreBrainstormBoard(tabId) {
-  const b = (state.brainstormBoards || []).find(x => x.id === tabId);
+export function restoreBrainstormBoard(tabId, surface = "gsi") {
+  const b = tabList(surface).find(x => x.id === tabId);
   if (!b) return;
   b.archived = false; b.updatedAt = Date.now();
   persist();
   renderBrainstormArchiveList();
-  renderBrainstormTabs();
+  renderBrainstormTabs(surface);
   toast(`Restored "${b.name}"`);
 }
-export function deleteBrainstormBoardPermanently(tabId) {
-  const b = (state.brainstormBoards || []).find(x => x.id === tabId);
+export function deleteBrainstormBoardPermanently(tabId, surface = "gsi") {
+  const b = tabList(surface).find(x => x.id === tabId);
   if (!b) return;
   if (!confirm(`Permanently delete "${b.name}"? This can't be undone.`)) return;
   // Tombstoned (deleted:true), not spliced out — same reasoning as the
@@ -1638,29 +2337,23 @@ export function deleteBrainstormBoardPermanently(tabId) {
   b.deleted = true; b.updatedAt = Date.now();
   persist();
   renderBrainstormArchiveList();
-  renderBrainstormTabs();
+  renderBrainstormTabs(surface);
   toast(`Deleted "${b.name}"`);
 }
 
-function renderBrainstormTabs() {
-  const list = document.getElementById("wbTabsList");
+function renderBrainstormTabs(surface) {
+  const list = document.getElementById(id(surface, "wbTabsList"));
   if (!list) return;
   if (renamingTabId) return; // don't blow away an in-progress inline rename with a rebuild
 
-  const boards = (state.brainstormBoards || []).filter(b => !b.archived && !b.deleted);
-  if (!boards.length) { addBrainstormBoard(); return; } // always leaves at least one open tab; recurses exactly once
-  if (!boards.some(b => b.id === state.activeBrainstormBoard)) state.activeBrainstormBoard = boards[0].id;
+  const boards = tabList(surface).filter(b => !b.archived && !b.deleted);
+  if (!boards.length) { addBrainstormBoard(surface); return; } // always leaves at least one open tab; recurses exactly once
+  if (!boards.some(b => b.id === state[TAB_SURFACES[surface].active])) state[TAB_SURFACES[surface].active] = boards[0].id;
 
   list.innerHTML = boards.map(b => `
-    <div class="wb-tab ${b.id === state.activeBrainstormBoard ? "active" : ""}" data-tab-id="${b.id}">
+    <div class="wb-tab ${b.id === state[TAB_SURFACES[surface].active] ? "active" : ""}" data-tab-id="${b.id}">
       <span class="wb-tab-name" data-tab-id="${b.id}">${esc(b.name)}</span>
       <button class="wb-tab-menu-btn" title="Tab options" data-tab-id="${b.id}">⋮</button>
-      <div class="wb-tab-menu" data-tab-id="${b.id}">
-        <button data-action="rename">Rename</button>
-        <button data-action="duplicate">Duplicate</button>
-        <button data-action="archive">Archive</button>
-        <button class="danger" data-action="delete">Delete</button>
-      </div>
     </div>`).join("");
 
   list.querySelectorAll(".wb-tab").forEach(el => {
@@ -1668,43 +2361,37 @@ function renderBrainstormTabs() {
     el.addEventListener("click", (evt) => {
       if (evt.target.closest(".wb-tab-menu") || evt.target.closest(".wb-tab-menu-btn")) return;
       if (evt.target.isContentEditable) return; // mid-rename — a stray click shouldn't switch tabs
-      switchBrainstormBoard(tabId);
+      switchBrainstormBoard(tabId, surface);
     });
     const nameEl = el.querySelector(".wb-tab-name");
-    nameEl.addEventListener("dblclick", (evt) => { evt.stopPropagation(); startRenameBrainstormTab(tabId); }); // desktop
+    nameEl.addEventListener("dblclick", (evt) => { evt.stopPropagation(); startRenameBrainstormTab(tabId, surface); }); // desktop
     let pressTimer = null;
     nameEl.addEventListener("pointerdown", (evt) => {
       if (evt.pointerType !== "touch") return;
-      pressTimer = setTimeout(() => startRenameBrainstormTab(tabId), 550); // mobile long-press
+      pressTimer = setTimeout(() => startRenameBrainstormTab(tabId, surface), 550); // mobile long-press
     });
     const cancelPress = () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } };
     nameEl.addEventListener("pointerup", cancelPress);
     nameEl.addEventListener("pointercancel", cancelPress);
     nameEl.addEventListener("pointermove", cancelPress);
 
-    el.querySelector(".wb-tab-menu-btn").addEventListener("click", (evt) => { evt.stopPropagation(); toggleBrainstormTabMenu(tabId); });
-    el.querySelectorAll(".wb-tab-menu button").forEach(btn => {
-      btn.addEventListener("click", (evt) => {
-        evt.stopPropagation();
-        closeBrainstormTabMenu();
-        const action = btn.dataset.action;
-        if (action === "rename") startRenameBrainstormTab(tabId);
-        else if (action === "duplicate") duplicateBrainstormBoard(tabId);
-        else if (action === "archive") archiveBrainstormBoard(tabId);
-        else if (action === "delete") deleteBrainstormBoardFromTabBar(tabId);
-      });
-    });
+    const menuBtn = el.querySelector(".wb-tab-menu-btn");
+    menuBtn.addEventListener("click", (evt) => { evt.stopPropagation(); toggleBrainstormTabMenu(tabId, surface, menuBtn); });
   });
 
+  /* The flyout lives on <body>, so a re-render doesn't destroy it — but it
+     does replace the ⋮ button it was positioned against. Re-anchor to the
+     new button, or close if that tab is gone. */
   if (openTabMenuId) {
-    const menu = list.querySelector(`.wb-tab-menu[data-tab-id="${openTabMenuId}"]`);
-    if (menu) menu.classList.add("open"); else openTabMenuId = null;
+    const btn = list.querySelector(`.wb-tab-menu-btn[data-tab-id="${openTabMenuId}"]`);
+    if (btn) positionTabFlyout(btn); else closeBrainstormTabMenu();
   }
 
-  const archiveBtn = document.getElementById("wbTabsArchiveBtn");
+  const archiveBtn = document.getElementById(id(surface, "wbTabsArchiveBtn"));
   if (archiveBtn) {
-    const n = (state.brainstormBoards || []).filter(b => b.archived && !b.deleted).length;
+    const n = tabList(surface).filter(b => b.archived && !b.deleted).length;
     archiveBtn.textContent = `🗄 Archived${n ? ` (${n})` : ""}`;
   }
   if (document.getElementById("wbArchiveModalBg")?.classList.contains("open")) renderBrainstormArchiveList();
 }
+

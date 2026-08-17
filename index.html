@@ -2,22 +2,68 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>LifeOS</title>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<link rel="stylesheet" href="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.css">
-<script src="https://unpkg.com/leaflet-draw@1.0.4/dist/leaflet.draw.js"></script>
-<link href="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css" rel="stylesheet">
-<script src="https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"></script>
-<script src="https://unpkg.com/@maplibre/maplibre-gl-leaflet/leaflet-maplibre-gl.js"></script>
+<!-- defer: these no longer block parsing or first paint. Execution order
+     is still document order, so app.js (a module, deferred by default)
+     still runs after all of them. -->
+<script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<meta name="theme-color" content="#F3EEE4">
+<!-- Installable to the iOS/iPadOS Home Screen and to Android launchers.
+     Deliberately NO service worker: one would cache the app shell for
+     offline use, but this project has already been bitten twice by stale
+     cached assets, and a service worker makes that failure mode both
+     stickier and much harder to clear from a phone. The manifest alone
+     gives the standalone window, the icon and the splash screen, which is
+     what actually changes how the app feels on a device. -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<!-- black-translucent lets the page colour run under the status bar, so
+     the dark theme reaches the top of the screen instead of leaving a
+     white strip. -->
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="LifeOS">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<!-- Deliberately inline and blocking, before any stylesheet. If the theme
+     were applied from a module it would run after first paint, so a dark-mode
+     user would get a full-brightness flash of cream on every single load.
+     This is the one case where a blocking script in <head> is correct. -->
+<script>
+  (function () {
+    try {
+      var v = localStorage.getItem("lifeos-theme");
+      if (v !== "light" && v !== "dark") {
+        v = (window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", v);
+      if (v === "dark") {
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute("content", "#1A1917");
+      }
+    } catch (e) { /* private browsing — fall through to light */ }
+  })();
+</script>
 <link href="https://cdn.jsdelivr.net/npm/quill@2/dist/quill.snow.css" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/quill@2/dist/quill.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/sortablejs@1/Sortable.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/quill@2/dist/quill.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1/Sortable.min.js"></script>
+<!-- Leaflet, Leaflet.draw, MapLibre and the MapLibre-Leaflet bridge used
+     to load here: about a megabyte fetched on every page load for maps
+     that appear on two pages. They are now loaded on first map open by
+     js/lazy-libs.js. -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600;9..144,700&family=Karla:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css">
+<!-- Inter only. Fraunces (serif display) and Karla are dropped: the
+     reference uses one clean sans throughout, and a serif heading beside
+     sans body text is the single most obvious departure from it. Fewer
+     files also means less to block first paint. -->
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<!-- Versioned so a deploy can never pair NEW JavaScript with the browser's
+     CACHED OLD stylesheet. Without it the two files expire independently:
+     markup and behaviour update while the rules that style them do not,
+     which shows up as new controls rendering completely unstyled — and is
+     nearly impossible to diagnose from a screenshot, because the code on
+     disk is correct. Bump on every release. -->
+<link rel="stylesheet" href="css/style.css?v=202608170432">
 </head>
 <body>
 <div class="shell">
@@ -31,30 +77,36 @@
       Overview</button>
     <button class="nav-item" data-page="dayof" onclick="go('dayof')">
       <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M3 9h18M8 2v4M16 2v4"/></svg>
-      Day Of</button>
+      Today</button>
     <button class="nav-item" data-page="trash" onclick="go('trash')">
       <svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0-1 14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2L4 6"/></svg>
       Trash<span class="hint" id="trashNavCount" style="margin-left:auto"></span></button>
     <p class="nav-label">Spaces</p>
+    <button class="nav-item" data-page="personal" onclick="go('personal')">
+      <svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+      Personal</button>
+    <button class="nav-item" data-page="health" onclick="go('health')">
+      <svg viewBox="0 0 24 24"><path d="M12 21s-8-4.9-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 10c0 6.1-8 11-8 11z"/></svg>
+      Health</button>
     <button class="nav-item" data-page="communication" onclick="go('communication')">
       <svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg>
       Communication</button>
     <button class="nav-item" data-page="finance" onclick="go('finance')">
       <svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="13" rx="2"/><path d="M2 10h20M6 15h4"/></svg>
       Finance</button>
-    <button class="nav-item" data-page="health" onclick="go('health')">
-      <svg viewBox="0 0 24 24"><path d="M12 21s-8-4.9-8-11a4.5 4.5 0 0 1 8-2.8A4.5 4.5 0 0 1 20 10c0 6.1-8 11-8 11z"/></svg>
-      Health</button>
     <button class="nav-item" data-page="travel" onclick="go('travel')">
       <svg viewBox="0 0 24 24"><path d="M2 16l20-7-9 11-2-6-6-2z"/></svg>
       Travel Plan</button>
-    <button class="nav-item" data-page="reference" onclick="go('reference')">
-      <svg viewBox="0 0 24 24"><path d="M4 19V5a2 2 0 0 1 2-2h13v18H6a2 2 0 0 1-2-2zm0 0a2 2 0 0 1 2-2h13"/></svg>
-      Reference</button>
     <button class="nav-item" data-page="work" onclick="go('work')">
       <svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
       Work · GSI</button>
-    <div class="sidebar-foot">
+    <button class="nav-item" data-page="reference" onclick="go('reference')">
+      <svg viewBox="0 0 24 24"><path d="M4 19V5a2 2 0 0 1 2-2h13v18H6a2 2 0 0 1-2-2zm0 0a2 2 0 0 1 2-2h13"/></svg>
+      Reference</button>
+    <button class="nav-item" data-page="entertainment" onclick="go('entertainment')">
+      <svg viewBox="0 0 24 24"><path d="M4 5h16v11H4zM8 20h8M12 16v4"/><path d="M9 8l5 2.5L9 13z"/></svg>
+      Entertainment</button>
+      <div class="sidebar-foot">
       <button class="gh-chip" onclick="openGhModal()" id="ghChip">
         <svg id="ghChipIcon" viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.26.72-1.55-2.55-.29-5.23-1.28-5.23-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.35.77 1.05.77 2.12v3.14c0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5z"/></svg>
         <span>
@@ -81,6 +133,9 @@
         <button class="pill" onclick="openSearch()" title="Search everything">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
           Search <span class="kbd">Ctrl K</span>
+        </button>
+        <button class="pill theme-toggle" id="themeToggle" onclick="toggleTheme()" aria-pressed="false" title="Switch to dark theme">
+          <span class="theme-icon" aria-hidden="true">&#9790;</span><span class="theme-label">Dark</span>
         </button>
         <span class="pill dot" id="syncPill">Local only</span>
         <button class="btn btn-ghost" onclick="syncNow()" id="syncBtn" title="Sync with GitHub">
@@ -142,7 +197,9 @@
         </div>
         <div class="t-add-row">
           <span class="t-add-icon">＋</span>
-          <input type="text" id="newTask" placeholder="Add a task" onkeydown="if(event.key==='Enter')addTask()">
+          <input type="text" id="newTask" placeholder="Add a task" autocomplete="off"
+                 oninput="saveNewTaskDraft(this.value)"
+                 onkeydown="if(event.key==='Enter')addTask()">
           <select id="newTaskProject" class="t-add-project" title="Add to a GSI project (optional)">
             <option value="">No project</option>
           </select>
@@ -233,10 +290,115 @@
         </div>
       </div>
 
+
+      <div class="card" id="gcalCard" style="margin-top:16px">
+        <div class="card-body" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:14px 18px">
+          <div>
+            <div style="font-weight:700;font-size:14px">📅 Google Calendar</div>
+            <div class="hint" id="gcalStatus">Tasks with a due date can sync as calendar events</div>
+          </div>
+          <div>
+            <button class="btn btn-primary" id="gcalConnectBtn" onclick="connectGoogleCalendar()">Connect</button>
+            <button class="btn btn-ghost" id="gcalDisconnectBtn" onclick="disconnectGoogleCalendar()" style="display:none">Disconnect</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======== PAGE: DAY OF ======== -->
+    <section class="page" id="page-dayof">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head"><h2>Today's focus</h2>
+            <button class="expand-btn" onclick="expandView('dayTasksContent','Today\'s focus')" title="View large">
+              <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
+          </div>
+          <div id="dayTasksContent"><div class="card-body" id="dayTasks"></div>
+            <!-- Overdue work, summarised on one line so a missed deadline
+                 stays visible without taking over today's list. -->
+            <div id="dayOverdue"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Today's habits</h2></div>
+          <div class="card-body" id="dayHabits"></div>
+        </div>
+      </div>
+      <div class="grid-2" style="margin-top:16px;align-items:start">
+        <div class="card">
+          <div class="card-head">
+            <h2>Journal — <span id="journalEditingLabel"></span></h2>
+            <div style="display:flex;gap:8px;align-items:center">
+              <div class="jcal-wrap">
+                <input type="date" id="journalDatePicker" onchange="selectJournalDate(this.value)" title="Jump to a date">
+                <button class="jcal-btn" onclick="toggleJournalCalendar(event)" title="Month view — days with an entry are marked">
+                  <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+                </button>
+                <div class="jcal-pop" id="journalCalPop">
+                  <div class="jcal-head">
+                    <button class="jcal-nav" onclick="shiftJournalCalMonth(-1)" title="Previous month">‹</button>
+                    <span id="journalCalLabel"></span>
+                    <button class="jcal-nav" onclick="shiftJournalCalMonth(1)" title="Next month">›</button>
+                  </div>
+                  <div class="jcal-dow"><div>M</div><div>T</div><div>W</div><div>T</div><div>F</div><div>S</div><div>S</div></div>
+                  <div class="jcal-days" id="journalCalGrid"></div>
+                  <div class="jcal-foot"><span class="jcal-legend"><i></i>has entry</span><span id="journalCalCount"></span></div>
+                </div>
+              </div>
+              <button class="btn btn-ghost" id="journalTodayBtn" onclick="journalGoToday()" style="display:none">Today</button>
+              <button class="expand-btn" onclick="expandView('journalEditorContent','Journal')" title="View large">
+                <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+              </button>
+            </div>
+          </div>
+          <div id="journalEditorContent"><div class="card-body">
+            <div id="dayJournalEditor" class="mm-rich-editor journal-rich-editor"></div>
+          </div></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Past entries</h2><button class="journal-sort-btn" id="journalSortBtn" onclick="toggleJournalSort()" title="Showing newest first — click for oldest first">↓ Most recent first</button>
+            <button class="expand-btn" onclick="expandView('journalListContent','Past entries')" title="View large">
+              <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
+          </div>
+          <div id="journalListContent">
+          <div class="card-body" style="padding-bottom:0">
+            <div class="journal-search-row">
+              <span class="journal-search-icon">🔍</span>
+              <input type="search" id="journalSearchInput" placeholder="Search entries — a word or a phrase" oninput="applyJournalSearch()">
+              <button class="journal-search-clear" id="journalSearchClearBtn" onclick="clearJournalSearch()" title="Clear search" style="display:none">✕</button>
+              <span class="hint" id="journalSearchStat"></span>
+            </div>
+            <div class="journal-filter-row">
+              <input type="date" id="journalFilterFrom" onchange="applyJournalFilter()" title="From date">
+              <span style="color:var(--muted);font-weight:700">–</span>
+              <input type="date" id="journalFilterTo" onchange="applyJournalFilter()" title="To date">
+              <button class="btn btn-ghost" id="journalFilterClearBtn" onclick="clearJournalFilter()" style="display:none">✕ Clear</button>
+              <button class="btn btn-ghost journal-export-btn" id="journalExportBtn" onclick="exportJournalRange()">⭳ Export .txt</button>
+            </div>
+          </div>
+          <div class="card-body" id="journalList" style="max-height:340px;overflow-y:auto"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+
+    <!-- ======== PAGE: COMMUNICATION ======== -->
+    <section class="page" id="page-communication">
+      <iframe src="pages/communication.html" class="iframe-page" title="Communication — daily English training"></iframe>
+      <!-- Whiteboard. Surface id is still "overview" for data compatibility —
+           see TAB_SURFACES in whiteboard.js. Sits after the iframe, which has a
+           fixed height, so the page simply scrolls to reach it. -->
       <div class="card" id="whiteboardCard-overview" style="margin-top:16px">
         <div class="card-head"><h2>Whiteboard</h2></div>
         <div class="card-body" style="padding-top:0">
-          <p class="hint" id="wbHint-overview" style="margin-bottom:8px">Select Pen or Eraser to start drawing with S Pen or Apple Pencil — finger scrolls, saves automatically.</p>
+          <div class="wb-tabs-row">
+            <div class="wb-tabs" id="wbTabsList-overview"></div>
+            <button class="wb-tab-add" onclick="addBrainstormBoard('overview')" title="New tab">+</button>
+            <button class="wb-tabs-archive-btn" id="wbTabsArchiveBtn-overview" onclick="openBrainstormArchive('overview')" title="Archived boards">🗄 Archived</button>
+          </div>
+          <p class="hint" id="wbHint-overview" style="margin-bottom:8px">Space for notes and sketching alongside your English practice — Pen or Eraser to start, S Pen or Apple Pencil to draw.</p>
           <div class="wb-canvas-area" id="wbCanvasArea-overview">
             <div class="wb-canvas-wrap" id="wbCanvasWrap-overview">
               <canvas class="whiteboard-canvas" id="whiteboardCanvas-overview"></canvas>
@@ -278,6 +440,11 @@
                 </div>
               </div>
 
+              <button class="wb-icon-tool" id="wbStickyBtn-overview" onclick="selectStickyTool('overview')" title="Sticky note — click the board to place one">
+                <svg viewBox="0 0 24 24"><path d="M4 4h13l3 3v13H4V4z"/><path d="M17 4v6h6"/></svg>
+              </button>
+              <button class="wb-icon-tool" id="wbStickyArchiveBtn-overview" onclick="openStickyArchive('overview')" title="Archived sticky notes">🗑</button>
+
               <div class="wb-toolbar-divider"></div>
 
               <button class="wb-icon-tool" onclick="undoWhiteboardStroke('overview')" title="Undo last stroke on the page you're viewing">
@@ -302,78 +469,6 @@
           </div>
         </div>
       </div>
-
-      <div class="card" id="gcalCard" style="margin-top:16px">
-        <div class="card-body" style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;padding:14px 18px">
-          <div>
-            <div style="font-weight:700;font-size:14px">📅 Google Calendar</div>
-            <div class="hint" id="gcalStatus">Tasks with a due date can sync as calendar events</div>
-          </div>
-          <div>
-            <button class="btn btn-primary" id="gcalConnectBtn" onclick="connectGoogleCalendar()">Connect</button>
-            <button class="btn btn-ghost" id="gcalDisconnectBtn" onclick="disconnectGoogleCalendar()" style="display:none">Disconnect</button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ======== PAGE: DAY OF ======== -->
-    <section class="page" id="page-dayof">
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-head"><h2>Today's focus</h2>
-            <button class="expand-btn" onclick="expandView('dayTasksContent','Today\'s focus')" title="View large">
-              <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-            </button>
-          </div>
-          <div id="dayTasksContent"><div class="card-body" id="dayTasks"></div></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Today's habits</h2></div>
-          <div class="card-body" id="dayHabits"></div>
-        </div>
-      </div>
-      <div class="grid-2" style="margin-top:16px;align-items:start">
-        <div class="card">
-          <div class="card-head">
-            <h2>Journal — <span id="journalEditingLabel"></span></h2>
-            <div style="display:flex;gap:8px;align-items:center">
-              <input type="date" id="journalDatePicker" onchange="selectJournalDate(this.value)" title="Jump to a date">
-              <button class="btn btn-ghost" id="journalTodayBtn" onclick="journalGoToday()" style="display:none">Today</button>
-              <button class="expand-btn" onclick="expandView('journalEditorContent','Journal')" title="View large">
-                <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-              </button>
-            </div>
-          </div>
-          <div id="journalEditorContent"><div class="card-body">
-            <textarea class="notes-area" id="dayJournal" placeholder="How did that day go?" oninput="saveJournal(this.value)" style="min-height:280px"></textarea>
-          </div></div>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Past entries</h2><span class="hint">Most recent first</span>
-            <button class="expand-btn" onclick="expandView('journalListContent','Past entries')" title="View large">
-              <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
-            </button>
-          </div>
-          <div id="journalListContent">
-          <div class="card-body" style="padding-bottom:0">
-            <div class="journal-filter-row">
-              <input type="date" id="journalFilterFrom" onchange="applyJournalFilter()" title="From date">
-              <span style="color:var(--muted);font-weight:700">–</span>
-              <input type="date" id="journalFilterTo" onchange="applyJournalFilter()" title="To date">
-              <button class="btn btn-ghost" id="journalFilterClearBtn" onclick="clearJournalFilter()" style="display:none">✕ Clear</button>
-            </div>
-          </div>
-          <div class="card-body" id="journalList" style="max-height:340px;overflow-y:auto"></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-
-    <!-- ======== PAGE: COMMUNICATION ======== -->
-    <section class="page" id="page-communication">
-      <iframe src="pages/communication.html" class="iframe-page" title="Communication — daily English training"></iframe>
     </section>
 
     <!-- ======== PAGE: WORK / GSI ======== -->
@@ -427,7 +522,17 @@
         <div class="card-body" id="ngdrList"></div>
         <div class="card-body gsi-add-row" style="padding-top:0">
           <input type="text" id="newNgdr" placeholder="Add a task, e.g. UAT test plan for AI module" onkeydown="if(event.key==='Enter')addNgdr()">
+          <button class="gsi-add-opts-btn" id="gsiAddOptsBtn" onclick="toggleGsiAddOptions()" title="Set a due date or a link for this task">🗓 🔗</button>
           <button class="gsi-add-btn" onclick="addNgdr()">Add</button>
+          <div class="gsi-add-options" id="gsiAddOptions">
+            <label class="gsi-add-opt"><span>🗓</span>
+              <input type="date" id="newNgdrDate" title="Due date (optional)" onkeydown="if(event.key==='Enter')addNgdr()">
+            </label>
+            <label class="gsi-add-opt gsi-add-opt-link"><span>🔗</span>
+              <input type="text" id="newNgdrLink" placeholder="Link (optional)" onkeydown="if(event.key==='Enter')addNgdr()">
+            </label>
+            <span class="gsi-add-target" id="gsiAddTarget"></span>
+          </div>
         </div>
         </div>
       </div>
@@ -436,6 +541,14 @@
           <input type="text" id="workDocsLabel" onchange="renameWorkDocsLabel(this.value)"
             style="border:none;background:transparent;font-family:'Fraunces',serif;font-size:19px;font-weight:600;flex:1;padding:0">
         </div>
+        <div class="card-body" style="padding-bottom:0">
+          <div class="tabs" id="workDocTabs"></div>
+          <div class="wd-group-row" id="workDocGroupRow">
+            <input type="text" id="workDocGroupName" onchange="renameWorkDocGroup(this.value)" title="Rename this tab">
+            <button class="icon-btn" onclick="archiveWorkDocGroup()" title="Archive this tab — keeps it, just hides it">🗄 Archive</button>
+            <button class="icon-btn" onclick="delWorkDocGroup()" title="Delete this tab (recoverable from Trash)">Delete</button>
+          </div>
+        </div>
         <div class="card-body">
           <div class="link-grid" id="workDocs" style="grid-template-columns:1fr"></div>
           <div class="add-inline">
@@ -443,21 +556,25 @@
             <input type="text" id="workDocUrl" placeholder="https://…">
             <button class="btn btn-ghost" onclick="addWorkDoc()">➕ Add</button>
           </div>
+          <button class="btn btn-ghost wd-archive-btn" id="workDocArchiveBtn" onclick="toggleWorkDocArchive()" style="display:none">🗄 Archived (0)</button>
+          <div class="wd-archive-panel" id="workDocArchivePanel"></div>
         </div>
       </div>
       <div class="card" style="margin-top:16px">
-        <div class="card-head"><h2>Notes</h2></div>
+        <div class="card-head"><h2>Notes</h2>
+          <button class="btn btn-ghost sec-note-add" onclick="addSectionNote('work')">+ New note</button>
+        </div>
         <div class="card-body">
-          <textarea class="notes-area" id="notes-work" placeholder="Reference notes, circular summaries, anything work…" oninput="saveSectionNotes('work',this.value)"></textarea>
+          <div class="sec-notes" id="secNotes-work"></div>
         </div>
       </div>
       <div class="card" id="whiteboardCard-gsi" style="margin-top:16px">
         <div class="card-head"><h2>Brainstorming board</h2></div>
         <div class="card-body" style="padding-top:0">
           <div class="wb-tabs-row">
-            <div class="wb-tabs" id="wbTabsList"></div>
+            <div class="wb-tabs" id="wbTabsList-gsi"></div>
             <button class="wb-tab-add" onclick="addBrainstormBoard()" title="New tab">+</button>
-            <button class="wb-tabs-archive-btn" id="wbTabsArchiveBtn" onclick="openBrainstormArchive()" title="Archived boards">🗄 Archived</button>
+            <button class="wb-tabs-archive-btn" id="wbTabsArchiveBtn-gsi" onclick="openBrainstormArchive()" title="Archived boards">🗄 Archived</button>
           </div>
           <p class="hint" id="wbHint-gsi" style="margin-bottom:8px">A quick space for scribbling ideas alongside your GSI Workspace tasks — Pen or Eraser to start, S Pen or Apple Pencil to draw.</p>
           <div class="wb-canvas-area" id="wbCanvasArea-gsi">
@@ -565,13 +682,195 @@
       </div>
     </section>
 
+    <!-- ======== PAGE: PERSONAL WORKSPACE ========
+         Same structure as Work · GSI above: a links card, a workspace tab
+         row, the project task card (Board/List + sort + archive), a
+         per-project documents card, a top-level documents card and Notes.
+         The daily work log, meeting minutes and brainstorming board are
+         deliberately not here — those are office-workflow surfaces
+         specific to GSI. Notes covers free-form writing instead. -->
+    <section class="page" id="page-personal">
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head"><h2>Personal links</h2></div>
+        <div class="card-body">
+          <div class="link-grid" id="pwLinks" style="grid-template-columns:1fr"></div>
+          <div class="add-inline">
+            <input type="text" id="pwLinkTitle" placeholder="Title">
+            <input type="text" id="pwLinkUrl" placeholder="https://…">
+            <button class="btn btn-ghost" onclick="addPwLink()">Add</button>
+          </div>
+        </div>
+      </div>
+      <h1 class="display" style="font-size:28px;margin-bottom:14px">Personal Workspace</h1>
+      <div class="wb-tabs-row" style="margin-bottom:12px">
+        <div class="wb-tabs" id="pwTabsList"></div>
+        <button class="wb-tab-add" onclick="addPwProject()" title="New workspace">+</button>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <input type="text" id="pwProjectName" onchange="renamePwProject(this.value)"
+            style="border:none;background:transparent;font-family:'Fraunces',serif;font-size:19px;font-weight:600;flex:1;padding:0">
+          <button class="icon-btn" id="pwProjectDelBtn" onclick="delPwProject()" title="Delete this project" style="display:none;margin-left:8px">Delete</button>
+          <button class="icon-btn gsi-restore-project-btn" id="pwProjectRestoreBtn" onclick="restorePwLastDeletedProject()" title="Restore the most recently deleted project" style="display:none;margin-left:6px">↺ Restore</button>
+          <button class="expand-btn" onclick="expandView('pwCardContent',document.getElementById('pwProjectName').value || 'Personal tasks')" title="View large">
+            <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+          </button>
+        </div>
+        <div id="pwCardContent">
+        <div class="card-body gsi-toolbar-row" style="padding-bottom:0">
+          <div class="seg" id="pwTaskViewSwitch">
+            <button data-view="board" onclick="setPwTaskView('board')">▦ Board</button>
+            <button data-view="list" onclick="setPwTaskView('list')">☰ List</button>
+          </div>
+          <select class="gsi-sort-sel" onchange="setPwSortMode(this.value)" title="Sort tasks">
+            <option value="default">Sort: Default</option>
+            <option value="date">Sort: Date</option>
+            <option value="priority">Sort: Priority</option>
+            <option value="status">Sort: Status</option>
+            <option value="alphabetical">Sort: Alphabetical</option>
+            <option value="newest">Sort: Newest</option>
+            <option value="oldest">Sort: Oldest</option>
+          </select>
+          <span class="hint" id="pwCount"></span>
+          <button class="gsi-archive-btn" id="pwArchiveBtn" onclick="openPwArchiveView()">📦 Archive</button>
+          <button class="gsi-del-completed-btn" onclick="archivePwCompletedTasks()">Archive completed</button>
+        </div>
+        <p class="hint" id="pwBoardDragHint" style="display:none;padding:0 18px 8px">↕️ Manual ordering is available only in Default Sort.</p>
+        <div class="card-body" id="pwTaskList"></div>
+        <div class="card-body gsi-add-row" style="padding-top:0">
+          <input type="text" id="newPwTask" placeholder="Add a task, e.g. Book Ladakh flights" onkeydown="if(event.key==='Enter')addPwTask()">
+          <button class="gsi-add-btn" onclick="addPwTask()">Add</button>
+        </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="card-head">
+          <input type="text" id="pwProjectDocsLabel" onchange="renamePwProjectDocsLabel(this.value)"
+            style="border:none;background:transparent;font-family:'Fraunces',serif;font-size:19px;font-weight:600;flex:1;padding:0">
+        </div>
+        <div class="card-body">
+          <div class="link-grid" id="pwProjectDocs" style="grid-template-columns:1fr"></div>
+          <div class="add-inline">
+            <input type="text" id="pwProjectDocName" placeholder="Document name">
+            <input type="text" id="pwProjectDocUrl" placeholder="https://…">
+            <button class="btn btn-ghost" onclick="addPwProjectDoc()">➕ Add</button>
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><h2>Personal documents</h2></div>
+        <div class="card-body">
+          <div class="link-grid" id="pwDocs" style="grid-template-columns:1fr"></div>
+          <div class="add-inline">
+            <input type="text" id="pwDocName" placeholder="Document name">
+            <input type="text" id="pwDocUrl" placeholder="https://…">
+            <button class="btn btn-ghost" onclick="addPwDoc()">➕ Add</button>
+          </div>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><h2>Notes</h2>
+          <button class="btn btn-ghost sec-note-add" onclick="addSectionNote('personal')">+ New note</button>
+        </div>
+        <div class="card-body">
+          <div class="sec-notes" id="secNotes-personal"></div>
+        </div>
+      </div>
+      <!-- Scratch board. The surface id stays "dayof" even though the card
+           now lives on Personal: every existing board in state.brainstormBoards
+           carries surface:"dayof", and state.whiteboards is keyed by it, so
+           renaming the id would orphan boards rather than move them. The id is
+           internal; the heading is what the person reads. -->
+      <div class="card" id="whiteboardCard-dayof" style="margin-top:16px">
+        <div class="card-head"><h2>Scratch board</h2></div>
+        <div class="card-body" style="padding-top:0">
+          <div class="wb-tabs-row">
+            <div class="wb-tabs" id="wbTabsList-dayof"></div>
+            <button class="wb-tab-add" onclick="addBrainstormBoard('dayof')" title="New tab">+</button>
+            <button class="wb-tabs-archive-btn" id="wbTabsArchiveBtn-dayof" onclick="openBrainstormArchive('dayof')" title="Archived boards">🗄 Archived</button>
+          </div>
+          <p class="hint" id="wbHint-dayof" style="margin-bottom:8px">A quick space for personal thinking — Pen or Eraser to start, S Pen or Apple Pencil to draw.</p>
+          <div class="wb-canvas-area" id="wbCanvasArea-dayof">
+            <div class="wb-canvas-wrap" id="wbCanvasWrap-dayof">
+              <canvas class="whiteboard-canvas" id="whiteboardCanvas-dayof"></canvas>
+              <svg class="wb-connector-layer" id="wbConnectorLayer-dayof"></svg>
+              <div class="wb-object-layer" id="wbObjLayer-dayof"></div>
+            </div>
+
+            <!-- Floating tool rail — vertical on desktop, bottom bar on mobile (CSS handles the switch) -->
+            <div class="wb-float-toolbar" id="wbFloatToolbar-dayof">
+              <div class="wb-float-tool-wrap">
+                <button class="wb-icon-tool" id="wbPenBtn-dayof" onclick="selectPenTool('dayof')" title="Pen">
+                  <svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                </button>
+                <div class="wb-flyout" id="wbPenFlyout-dayof">
+                  <div class="wb-colors">
+                    <button class="wb-color-swatch" data-color="#1B1B1A" style="background:#1B1B1A" onclick="setWhiteboardColor('dayof','#1B1B1A')" title="Black"></button>
+                    <button class="wb-color-swatch" data-color="#DC2626" style="background:#DC2626" onclick="setWhiteboardColor('dayof','#DC2626')" title="Red"></button>
+                    <button class="wb-color-swatch" data-color="#2563EB" style="background:#2563EB" onclick="setWhiteboardColor('dayof','#2563EB')" title="Blue"></button>
+                    <button class="wb-color-swatch" data-color="#16A34A" style="background:#16A34A" onclick="setWhiteboardColor('dayof','#16A34A')" title="Green"></button>
+                    <button class="wb-color-swatch" data-color="#F59E0B" style="background:#F59E0B" onclick="setWhiteboardColor('dayof','#F59E0B')" title="Orange"></button>
+                    <button class="wb-color-swatch" data-color="#7C3AED" style="background:#7C3AED" onclick="setWhiteboardColor('dayof','#7C3AED')" title="Purple"></button>
+                  </div>
+                  <div class="wb-flyout-divider"></div>
+                  <div class="wb-widths">
+                    <button class="wb-width-btn" data-width="thin" onclick="setWhiteboardWidth('dayof','thin')" title="Thin">●</button>
+                    <button class="wb-width-btn" data-width="medium" onclick="setWhiteboardWidth('dayof','medium')" title="Medium">●</button>
+                    <button class="wb-width-btn" data-width="thick" onclick="setWhiteboardWidth('dayof','thick')" title="Thick">●</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="wb-float-tool-wrap">
+                <button class="wb-icon-tool" id="wbEraseBtn-dayof" onclick="selectEraserTool('dayof')" title="Eraser">
+                  <svg viewBox="0 0 24 24"><path d="M20 20H8L3 15a1.5 1.5 0 0 1 0-2.1L13 3l8 8-8 8"/><path d="M8 20l6-6"/></svg>
+                </button>
+                <div class="wb-flyout" id="wbEraserSizes-dayof">
+                  <button class="wb-eraser-size-btn" data-size="small" onclick="setEraserSize('dayof','small')" title="Small eraser">Small</button>
+                  <button class="wb-eraser-size-btn" data-size="large" onclick="setEraserSize('dayof','large')" title="Large eraser — erase quickly">Large</button>
+                </div>
+              </div>
+
+              <button class="wb-icon-tool" id="wbStickyBtn-dayof" onclick="selectStickyTool('dayof')" title="Sticky note — click the board to place one">
+                <svg viewBox="0 0 24 24"><path d="M4 4h13l3 3v13H4V4z"/><path d="M17 4v6h6"/></svg>
+              </button>
+              <button class="wb-icon-tool" id="wbStickyArchiveBtn-dayof" onclick="openStickyArchive('dayof')" title="Archived sticky notes">🗑</button>
+
+              <div class="wb-toolbar-divider"></div>
+
+              <button class="wb-icon-tool" onclick="undoWhiteboardStroke('dayof')" title="Undo last stroke on the page you're viewing">
+                <svg viewBox="0 0 24 24"><path d="M3 10h10a5 5 0 0 1 0 10H8"/><path d="M3 10l5-5M3 10l5 5"/></svg>
+              </button>
+              <button class="wb-icon-tool" onclick="clearWhiteboardPage('dayof')" title="Clear the page you're currently viewing">
+                <svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V6h12z"/></svg>
+              </button>
+            </div>
+
+            <!-- Zoom — a separate small floating control, bottom-right corner -->
+            <div class="wb-zoom-float" id="wbZoomFloat-dayof">
+              <button onclick="zoomWhiteboardOut('dayof')" title="Zoom out">−</button>
+              <span class="wb-zoom-level" id="wbZoomLevel-dayof">100%</span>
+              <button onclick="zoomWhiteboardIn('dayof')" title="Zoom in">+</button>
+              <button class="wb-zoom-reset" onclick="resetWhiteboardZoom('dayof')" title="Reset zoom">100%</button>
+            </div>
+
+            <button class="wb-fullscreen-btn" id="wbFullscreenBtn-dayof" onclick="toggleWhiteboardFullscreen('dayof')" title="Full screen">
+              <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- ======== PAGE: FINANCE ======== -->
     <section class="page" id="page-finance">
       <h1 class="display" style="font-size:28px;margin-bottom:14px">Finance</h1>
       <div class="grid-2">
-        <div class="card"><div class="card-head"><h2>Notes</h2></div>
+        <div class="card"><div class="card-head"><h2>Notes</h2>
+            <button class="btn btn-ghost sec-note-add" onclick="addSectionNote('finance')">+ New note</button>
+          </div>
           <div class="card-body">
-            <textarea class="notes-area" id="notes-finance" placeholder="Everything about finance lives here…" oninput="saveFinanceNotes(this.value)"></textarea>
+            <div class="sec-notes" id="secNotes-finance"></div>
           </div>
         </div>
         <div class="card"><div class="card-head"><h2>Links</h2></div>
@@ -686,9 +985,11 @@
     <section class="page" id="page-health">
       <h1 class="display" style="font-size:28px;margin-bottom:14px">Health</h1>
       <div class="grid-2">
-        <div class="card"><div class="card-head"><h2>Notes</h2></div>
+        <div class="card"><div class="card-head"><h2>Notes</h2>
+            <button class="btn btn-ghost sec-note-add" onclick="addSectionNote('health')">+ New note</button>
+          </div>
           <div class="card-body">
-            <textarea class="notes-area" id="notes-health" placeholder="Everything about health lives here…" oninput="saveHealthNotes(this.value)"></textarea>
+            <div class="sec-notes" id="secNotes-health"></div>
           </div>
         </div>
         <div class="card"><div class="card-head"><h2>Links</h2></div>
@@ -772,11 +1073,22 @@
       </div>
       <div class="card" style="margin-top:16px">
         <div class="card-head"><h2>Packing list</h2></div>
+        <div class="card-body" style="padding-bottom:0">
+          <div class="tabs" id="packListTabs"></div>
+          <div class="pack-list-name-row">
+            <input type="text" id="packListName" onchange="renamePackList(this.value)" title="Rename this packing list">
+            <button class="icon-btn" id="packListDelBtn" onclick="delPackList()" title="Delete this packing list" style="display:none">Delete</button>
+          </div>
+        </div>
         <div class="card-body" id="travelPackingList"></div>
         <div class="card-body" style="padding-top:0">
           <div class="add-inline">
-            <input type="text" id="newPackingItem" placeholder="Passport, chargers, warm jacket…" onkeydown="if(event.key==='Enter')addPackingItem()">
+            <input type="text" id="newPackingItem" placeholder="Passport, chargers, warm jacket… (paste a link and it becomes tappable)" onkeydown="if(event.key==='Enter')addPackingItem()">
             <button class="btn btn-ghost" onclick="addPackingItem()">Add</button>
+          </div>
+          <div class="pack-notes-wrap">
+            <label class="pack-notes-label">Notes for this list</label>
+            <div id="packListNotesEditor" class="mm-rich-editor pack-notes-editor"></div>
           </div>
         </div>
       </div>
@@ -836,14 +1148,155 @@
       </div>
     </section>
 
+    <!-- ======== PAGE: ENTERTAINMENT ======== -->
+    <section class="page" id="page-entertainment">
+      <h1 class="display" style="font-size:28px;margin-bottom:4px">Entertainment</h1>
+      <p class="hint" style="margin:0 0 14px">Books, music and video worth keeping track of.</p>
+
+      <div class="ent-layout">
+        <aside class="ent-side">
+          <div class="card">
+            <div class="card-head"><h2>Browse</h2></div>
+            <div class="card-body">
+              <div class="ent-filters" id="entFilters"></div>
+              <input type="search" id="entSearch" class="ent-search" placeholder="Search the catalogue…" oninput="searchEntertainment()">
+            </div>
+          </div>
+          <div class="card" style="margin-top:16px">
+            <div class="card-head"><h2 id="entTagHead">Tags</h2></div>
+            <div class="card-body"><div class="ent-tagfilters" id="entTagFilters"></div></div>
+          </div>
+          <div class="card" style="margin-top:16px">
+            <div class="card-head"><h2>Catalogue</h2></div>
+            <div class="card-body"><div class="ent-counts" id="entCounts"></div></div>
+          </div>
+        </aside>
+
+        <main class="ent-main">
+          <div class="card ent-focus-card">
+            <div class="card-body"><div class="ent-focus" id="entFocus"></div></div>
+          </div>
+
+          <div class="card" style="margin-top:16px">
+            <div class="card-body ent-toolbar">
+              <div class="ent-tabs" id="entStatusTabs"></div>
+              <div class="ent-toolbar-right">
+                <div class="ent-viewtoggle" id="entViewToggle">
+                  <button data-view="grid" onclick="setEntertainmentView('grid')" title="Grid view">▦</button>
+                  <button data-view="list" onclick="setEntertainmentView('list')" title="List view">☰</button>
+                </div>
+                <select id="entSort" class="ent-sort" onchange="sortEntertainment(this.value)" title="Sort">
+                  <option value="added">Sort: Date added</option>
+                  <option value="rating">Sort: Rating</option>
+                  <option value="title">Sort: Title (A–Z)</option>
+                </select>
+              </div>
+            </div>
+            <div class="card-body" style="padding-top:0">
+              <div class="ent-summary" id="entSummary"></div>
+              <div class="ent-grid" id="entGrid"></div>
+              <button class="btn btn-ghost ent-more" id="entMore" onclick="showMoreEntertainment()" style="display:none"></button>
+              <button class="btn btn-ghost ent-archive-btn" id="entArchiveBtn" onclick="toggleEntertainmentArchivePanel()" style="display:none"></button>
+              <div class="wd-archive-panel" id="entArchivePanel"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:16px">
+            <div class="card-head"><h2>Add to the catalogue</h2></div>
+            <div class="card-body">
+              <div class="ent-add">
+                <select id="entType" class="ent-add-type" title="What kind of thing is this?">
+                  <option value="book">📖 Book</option>
+                  <option value="music">🎵 Music</option>
+                  <option value="video">🎬 Video</option>
+                </select>
+                <select id="entStatus" class="ent-add-type" title="Where are you with it?">
+                  <option value="want">Want to</option>
+                  <option value="doing">In progress</option>
+                  <option value="done">Finished</option>
+                </select>
+                <input type="text" id="entTitle" placeholder="Title" onkeydown="if(event.key==='Enter')addEntertainment()">
+                <input type="text" id="entCreator" placeholder="Author / artist / channel" onkeydown="if(event.key==='Enter')addEntertainment()">
+                <input type="text" id="entUrl" placeholder="Link (optional)" onkeydown="if(event.key==='Enter')addEntertainment()">
+                <input type="text" id="entTags" list="entTagOptions" placeholder="Tags, comma separated (optional)" onkeydown="if(event.key==='Enter')addEntertainment()">
+                <datalist id="entTagOptions"></datalist>
+                <input type="text" id="entNote" placeholder="A note to yourself (optional)" onkeydown="if(event.key==='Enter')addEntertainment()">
+                <button class="btn" onclick="addEntertainment()">Add entry</button>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </section>
+
     <!-- ======== PAGE: TRASH ======== -->
     <section class="page" id="page-trash">
       <h1 class="display" style="font-size:28px;margin-bottom:14px">Trash</h1>
       <div class="card">
-        <div class="card-head"><h2>Deleted items</h2><span class="hint" id="trashCount"></span></div>
+        <div class="card-head">
+          <button class="trash-collapse-btn" id="trashCollapseBtn" onclick="toggleTrashList()"
+            aria-expanded="true" aria-controls="trashCollapse">
+            <span class="trash-collapse-chevron" aria-hidden="true">&#9662;</span>
+            <h2>Deleted items</h2>
+          </button>
+          <span class="hint" id="trashCount"></span>
+        </div>
+        <div class="card-body trash-collapse" id="trashCollapse">
+          <div class="trash-collapse-inner">
+            <p class="hint" style="margin-top:0">Anything deleted anywhere in LifeOS lands here first. Restore it any time within 30 days, or delete it for good.</p>
+            <div id="trashList"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><h2>Backup</h2><span class="hint" id="backupStatus"></span></div>
+        <!-- Why saves take as long as they do, and what to remove. -->
+        <div class="card-body" id="sizeBreakdown" style="padding-top:0"></div>
+        <div class="card-body" style="padding-top:0">
+          <div class="reclaim-box">
+            <div class="reclaim-head">
+              <span class="reclaim-title">Reclaim space</span>
+              <button class="btn btn-primary" onclick="reclaimSpace()">Reclaim space</button>
+            </div>
+            <p class="hint reclaim-est" id="reclaimEstimate"></p>
+            <p class="hint" style="margin:6px 0 0">
+              Removes whiteboard copies left behind by earlier updates, and redundant points from pen
+              strokes. <b>Your drawings look exactly the same.</b> A snapshot is taken first, so this
+              is fully undoable from Restore.
+            </p>
+          </div>
+        </div>
         <div class="card-body">
-          <p class="hint" style="margin-top:0">Anything deleted anywhere in LifeOS lands here first. Restore it any time within 30 days, or delete it for good.</p>
-          <div id="trashList"></div>
+          <p class="hint" style="margin-top:0">A backup is a file that leaves this device. Download one regularly and keep it in Google Drive, OneDrive, or on a disk &mdash; Supabase and this browser can both fail, and a copy you hold cannot.</p>
+          <div class="backup-actions">
+            <button class="btn" onclick="downloadBackup()">&darr; Download backup (.json)</button>
+            <label class="btn btn-ghost backup-import-label">
+              &uarr; Restore from file
+              <input type="file" accept="application/json,.json" onchange="importBackupFile(this)" hidden>
+            </label>
+            <button class="btn btn-ghost" onclick="takeSnapshotNow()">&#128247; Snapshot now</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><h2>Data health</h2></div>
+        <div class="card-body">
+          <p class="hint" style="margin-top:0">Checks your data for faults that could hide your work or make a page fail to load. Nothing you've written is ever deleted by a repair.</p>
+          <div class="backup-actions">
+            <button class="btn" onclick="runDataHealthCheck()">&#128269; Check my data</button>
+            <button class="btn btn-ghost" id="healthRepairBtn" onclick="repairDataProblems()" style="display:none">&#128295; Repair problems</button>
+          </div>
+          <div id="healthReport"></div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px">
+        <div class="card-head"><h2>Snapshot history</h2></div>
+        <div class="card-body">
+          <p class="hint" style="margin-top:0">Automatic local restore points, taken every few hours. Good for undoing a bad edit or a mass deletion &mdash; but they live in this browser, so they are not a substitute for a downloaded backup.</p>
+          <div id="snapshotList"></div>
         </div>
       </div>
     </section>
@@ -852,6 +1305,56 @@
 </div>
 
 <!-- ============ ACCOUNT / SIGN-IN MODAL ============ -->
+<div class="modal-bg" id="entEditModalBg">
+  <div class="modal" style="max-width:520px">
+    <div class="expand-modal-head" style="margin-bottom:14px">
+      <h2>Edit entry</h2>
+      <button class="btn btn-ghost" onclick="closeEntertainmentEdit()">✕ Close</button>
+    </div>
+    <div class="ent-add">
+      <select id="entEditType" class="ent-add-type" title="What kind of thing is this?">
+        <option value="book">📖 Book</option>
+        <option value="music">🎵 Music</option>
+        <option value="video">🎬 Video</option>
+      </select>
+      <select id="entEditStatus" class="ent-add-type" title="Where are you with it?">
+        <option value="want">Want to</option>
+        <option value="doing">In progress</option>
+        <option value="done">Finished</option>
+      </select>
+      <input type="text" id="entEditTitle" placeholder="Title" onkeydown="if(event.key==='Enter')saveEntertainmentEdit()">
+      <input type="text" id="entEditCreator" placeholder="Author / artist / channel" onkeydown="if(event.key==='Enter')saveEntertainmentEdit()">
+      <input type="text" id="entEditUrl" placeholder="Link (optional)" onkeydown="if(event.key==='Enter')saveEntertainmentEdit()">
+      <input type="text" id="entEditTags" list="entEditTagOptions" placeholder="Tags, comma separated" onkeydown="if(event.key==='Enter')saveEntertainmentEdit()">
+      <datalist id="entEditTagOptions"></datalist>
+      <input type="text" id="entEditNote" placeholder="A note to yourself (optional)" onkeydown="if(event.key==='Enter')saveEntertainmentEdit()">
+    </div>
+    <div class="ent-edit-actions">
+      <button class="btn" onclick="saveEntertainmentEdit()">Save changes</button>
+      <button class="btn btn-ghost" onclick="closeEntertainmentEdit()">Cancel</button>
+      <button class="btn btn-ghost ent-edit-del" onclick="deleteFromEntertainmentEdit()">Delete entry</button>
+    </div>
+  </div>
+</div>
+
+<!-- Task detail overlay. role/aria-modal and the labelled title are what
+     make this announce as a dialog to a screen reader; focus trapping and
+     Escape are handled in js/task-modal.js. -->
+<div class="tm-bg" id="taskModalBg" role="dialog" aria-modal="true" aria-labelledby="taskModalBarTitle" aria-hidden="true">
+  <div class="tm-shell">
+    <header class="tm-head">
+      <span class="tm-crumb" id="taskModalCrumb"></span>
+      <h2 class="tm-bar-title" id="taskModalBarTitle">Task</h2>
+      <div class="tm-head-actions">
+        <button class="tm-icon" id="taskModalPrev" onclick="taskModalStep(-1)" title="Previous task (↑)" aria-label="Previous task">⌃</button>
+        <button class="tm-icon" id="taskModalNext" onclick="taskModalStep(1)" title="Next task (↓)" aria-label="Next task">⌄</button>
+        <button class="tm-icon tm-close" onclick="closeTaskModal()" title="Close (Esc)" aria-label="Close">✕</button>
+      </div>
+    </header>
+    <div class="tm-body" id="taskModalBody"></div>
+  </div>
+</div>
+
 <div class="modal-bg" id="taskPopupModalBg">
   <div class="modal" style="max-width:420px">
     <div class="expand-modal-head" style="margin-bottom:14px">
@@ -926,6 +1429,30 @@
   </div>
 </div>
 
+<!-- One sticky-note archive modal per board surface. openStickyArchive()
+     looks up wbStickyArchiveModalBg-<surface>, so a surface without its own
+     modal has an archive button that silently does nothing — which is what
+     the Scratch board shipped with. -->
+<div class="gsi-archive-modal-bg" id="wbStickyArchiveModalBg-dayof">
+  <div class="gsi-archive-modal">
+    <div class="expand-modal-head">
+      <h2>Archived sticky notes</h2>
+      <button class="btn btn-ghost" onclick="closeStickyArchive('dayof')">✕ Close</button>
+    </div>
+    <div class="gsi-archive-modal-body" id="wbStickyArchiveList-dayof"></div>
+  </div>
+</div>
+
+<div class="gsi-archive-modal-bg" id="wbStickyArchiveModalBg-overview">
+  <div class="gsi-archive-modal">
+    <div class="expand-modal-head">
+      <h2>Archived sticky notes</h2>
+      <button class="btn btn-ghost" onclick="closeStickyArchive('overview')">✕ Close</button>
+    </div>
+    <div class="gsi-archive-modal-body" id="wbStickyArchiveList-overview"></div>
+  </div>
+</div>
+
 <div class="gsi-archive-modal-bg" id="wbStickyArchiveModalBg-gsi">
   <div class="gsi-archive-modal">
     <div class="expand-modal-head">
@@ -943,6 +1470,37 @@
       <button class="btn btn-ghost" onclick="closeArchiveView()">✕ Close</button>
     </div>
     <div class="gsi-archive-modal-body" id="gsiArchiveList"></div>
+  </div>
+</div>
+
+<!-- A private link to a board. The link carries only the board's id, so
+     it is useless to anyone not signed in to this account — access is
+     enforced by Supabase row-level security, not by secrecy of the id. -->
+<div class="share-modal-bg" id="shareBoardModalBg">
+  <div class="share-modal">
+    <div class="expand-modal-head">
+      <h2>Link to &ldquo;<span id="shareBoardTitle"></span>&rdquo;</h2>
+      <button class="btn btn-ghost" onclick="closeShareBoardDialog()">&#10005; Close</button>
+    </div>
+    <div class="share-modal-body">
+      <p class="share-lead">A private link straight to this board. Save it, bookmark it, or send it to yourself &mdash; opening it on any device jumps to this board, fully editable.</p>
+      <input type="text" id="shareBoardUrl" class="share-url" readonly onclick="this.select()">
+      <div class="share-actions">
+        <button class="btn btn-primary" onclick="copyShareLink()">Copy link</button>
+        <button class="btn btn-ghost" id="shareNativeBtn" onclick="shareLinkViaSheet()">Send to myself&hellip;</button>
+      </div>
+      <p class="share-fineprint"><b>Only you can open this.</b> The link contains nothing but the board&rsquo;s id &mdash; no notes, no drawings. Anyone else who opens it sees their own LifeOS and a message that the board isn&rsquo;t in their account. Signed out, it asks you to sign in first.</p>
+    </div>
+  </div>
+</div>
+
+<div class="gsi-archive-modal-bg" id="pwArchiveModalBg">
+  <div class="gsi-archive-modal">
+    <div class="expand-modal-head">
+      <h2>Archived tasks</h2>
+      <button class="btn btn-ghost" onclick="closePwArchiveView()">✕ Close</button>
+    </div>
+    <div class="gsi-archive-modal-body" id="pwArchiveList"></div>
   </div>
 </div>
 
@@ -999,6 +1557,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script type="module" src="js/app.js"></script>
+<script type="module" src="js/app.js?v=202608170432"></script>
 </body>
 </html>

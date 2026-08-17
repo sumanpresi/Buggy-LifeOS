@@ -6,17 +6,26 @@
    in two different places. GSI tasks keep their own storage and schema
    (a 4-state status, not a simple done/not-done) — this only merges them
    for DISPLAY, routing edits back to the correct underlying data. */
-import { state, uid, esc, persist, rerender } from './state.js';
-import { toast, autoGrow } from './ui.js';
+import { state, uid, esc, persist, rerender, touch } from './state.js';
+import { isComposerOpen, composerHtml, openComposer, nativeColumnAccepts } from './composer.js';
+import { toast, autoGrow, preserveBoardScroll } from './ui.js';
 import { moveToTrash } from './trash.js';
 import { syncTaskToGoogle } from './google-calendar.js';
 import { getAllGsiTasksFlat, findProjectTask, editProjectTask, setTaskStatus as setGsiTaskStatus,
   delProjectTask, toggleProjectTaskFlag, archiveGsiTaskEntry,
   getProjectList, addProjectTaskRaw, moveProjectTask, pluckProjectTask } from './gsi.js';
+import { changePwTaskProject, findPwProjectTask, editPwProjectTask, setPwTaskStatus, togglePwProjectTaskFlag, delPwProjectTask,
+  getAllPwTasksFlat, archivePwTaskEntry, getPwProjectList,
+  addPwProjectTaskRaw, pluckPwProjectTask } from './personal.js';
 
 let taskFilter = "all"; // "all" | "work" | "personal"
 let sortByDate = false;
 let taskView = null; // "list" | "board" | "calendar" — lazily initialized from state.taskViewPref on first render (see renderTasks), then kept in sync with it on every change
+/* Which calendar days are showing all their tasks rather than the first
+   three. View-only and per-session: not persisted, not synced — the same
+   treatment as which task sections are collapsed. Cleared when the month
+   changes, since the dates no longer apply. */
+let expandedCalDays = new Set();
 let calendarMonth = (() => { const d = new Date(); d.setDate(1); return d; })(); // first-of-month, tracks which month Calendar view is showing
 let collapsedSections = new Set(); // UI-only display state, not persisted — which of Today/Upcoming/Completed are collapsed
 let expandedTaskId = null; // UI-only — which single row currently has its edit controls open
@@ -58,12 +67,40 @@ function initTaskSorting() {
   if (taskView !== "list" || sortByDate || typeof Sortable === "undefined") return;
   document.querySelectorAll("#taskList .t-section-rows-inner").forEach(container => {
     sortableInstances.push(Sortable.create(container, {
-      handle: ".t-drag-handle",
+      filter: "button, input, select, textarea, a, .t-chk",
+      preventOnFilter: false,
       filter: ".t-drag-handle-spacer", // the GSI-row placeholder isn't a handle at all, so grabbing it (or a GSI row generally) never starts a drag
       draggable: ".t-row[data-is-gsi='0']", // only native rows are ever pick-up-able
-      preventOnFilter: false, // a tap that misses the (non-existent) handle on a GSI row should still behave as a normal click, not get swallowed
-      animation: 200,
-      delay: 300, delayOnTouchOnly: true, touchStartThreshold: 5, // long-press to start on touch; no delay for mouse
+      preventOnFilter: false, // a tap that misses the (non-existent) handle on a GSI row should still behave as a normal click, not get swallowed // long-press to start on touch; no delay for mouse
+      /* The dragged clone is appended to <body> and forced onto Sortable's
+         own fallback renderer.
+
+         Without fallbackOnBody the clone stays inside the column, and the
+         column sits inside a .card that carries backdrop-filter — which
+         makes that card the containing block for position:fixed. The clone
+         is then positioned relative to the card rather than the screen, so
+         it trails the finger by the card's offset from the viewport. That
+         is the visible gap between finger and card on touch.
+
+         forceFallback keeps desktop and touch on the same code path, so
+         the two behave identically instead of desktop using native HTML5
+         drag with its own quirks. */
+      forceFallback: true,
+      fallbackOnBody: true,
+      fallbackTolerance: 4,
+      /* Long-press to lift, so a plain swipe still scrolls the board.
+         200ms rather than 300 — Todoist feels immediate because the lift
+         happens before you have consciously waited for it. */
+      delay: 200, delayOnTouchOnly: true, touchStartThreshold: 6,
+      /* Faster than the previous 200ms: the reflow animation is what makes
+         a board feel sluggish once several cards shuffle at once. */
+      animation: 140,
+      easing: "cubic-bezier(0.2, 0, 0.2, 1)",
+      /* Marks the whole document while a lift is in progress so the CSS
+         can drop the board's blur for the duration. Cleared in onEnd —
+         and also on cancel, since a drag abandoned off-screen would
+         otherwise leave the board unblurred until the next reload. */
+      onStart: () => document.body.classList.add("is-dragging"),
       ghostClass: "t-row-ghost", dragClass: "t-row-dragging", chosenClass: "t-row-chosen",
       scroll: true, scrollSensitivity: 90, scrollSpeed: 12,
       onEnd: handleTaskDragEnd,
@@ -71,6 +108,7 @@ function initTaskSorting() {
   });
 }
 function handleTaskDragEnd(evt) {
+  markDragJustEnded(); // a drop lands a click on the card — don't let it open the task
   const draggedId = evt.item.dataset.taskId;
   const draggedTask = state.tasks.find(t => t.id === draggedId);
   if (!draggedTask) { renderTasks(); return; } // shouldn't happen — GSI rows can't be dragged — but stay safe rather than silently do nothing
@@ -114,18 +152,29 @@ function initBoardSorting() {
   document.querySelectorAll("#taskList .t-board-col-body").forEach(container => {
     boardSortableInstances.push(Sortable.create(container, {
       group: "task-board", // shared across every column — this is what allows dragging between them, not just within one
-      handle: ".t-board-card-handle",
+      filter: "button, input, select, textarea, a, .t-chk",
+      preventOnFilter: false,
       draggable: ".t-board-card", // GSI cards are pick-up-able here too — moveTaskToColumn routes them through setGsiTaskStatus/editProjectTask/archiveGsiTaskEntry instead of the native task functions
       preventOnFilter: false,
-      animation: 200,
-      delay: 300, delayOnTouchOnly: true, touchStartThreshold: 5,
+      animation: 140,
+      easing: "cubic-bezier(0.2, 0, 0.2, 1)",
+      delay: 200, delayOnTouchOnly: true, touchStartThreshold: 6,
+      /* Same fallback treatment as the other boards: the clone goes on
+         <body> so a .card's backdrop-filter can't become its containing
+         block and offset it from the finger. */
+      forceFallback: true,
+      fallbackOnBody: true,
+      fallbackTolerance: 4,
       ghostClass: "t-row-ghost", dragClass: "t-row-dragging", chosenClass: "t-row-chosen",
       scroll: true, scrollSensitivity: 90, scrollSpeed: 12,
+      onStart: () => document.body.classList.add("is-dragging"),
       onEnd: handleBoardDragEnd,
     }));
   });
 }
 function handleBoardDragEnd(evt) {
+  document.body.classList.remove("is-dragging");
+  markDragJustEnded(); // a drop lands a click on the card — don't let it open the task
   const draggedId = evt.item.dataset.taskId;
   const fromCol = evt.from.closest(".t-board-col")?.dataset.boardCol;
   const toCol = evt.to.closest(".t-board-col")?.dataset.boardCol;
@@ -140,12 +189,16 @@ function handleBoardDragEnd(evt) {
     handleTaskDragEnd(evt);
     return;
   }
-  const ok = moveTaskToColumn(draggedId, toCol);
-  // Always re-render regardless of outcome — this is what makes a
-  // rejected move (e.g. dropping into Overdue without a qualifying
-  // date) visually snap back to wherever the task actually belongs,
-  // since the board is rebuilt fresh from real data rather than
-  // trying to manually undo whatever SortableJS already did to the DOM.
+  const ok = preserveBoardScroll(() => moveTaskToColumn(draggedId, toCol));
+  /* Always re-render regardless of outcome. The board is rebuilt from
+     real data rather than trying to unpick whatever SortableJS already
+     did to the DOM, so a task always lands where its data says it
+     belongs.
+
+     No column rejects a drop any more — Overdue was the last one, and it
+     now dates the task yesterday instead of refusing. The `ok === false`
+     branch is kept as a backstop in case a future column needs to decline
+     one, since silently swallowing a refused move would look like a bug. */
   renderTasks();
   if (ok === false) toast("That task can't move there");
 }
@@ -160,12 +213,20 @@ function handleBoardDragEnd(evt) {
 function moveTaskToColumn(id, targetCol) {
   const found = findAnyTask(id);
   if (!found) return false;
-  const { task: t, isGsi, project } = found;
+  const { task: t, isGsi, isPersonal, project } = found;
   const todayStr = new Date().toISOString().slice(0, 10);
-  const curDate = isGsi ? t.date : t.dueDate;
-  const done = isGsi ? t.status === "done" : t.done;
+  // Personal tasks share GSI's field shape (date/status), so they read the
+  // same way — but every WRITE below dispatches to its own tree.
+  const projShaped = isGsi || isPersonal;
+  const curDate = projShaped ? t.date : t.dueDate;
+  const done = projShaped ? t.status === "done" : t.done;
 
   if (targetCol === "archived") {
+    if (isPersonal) {
+      if (t.status !== "done") setPwTaskStatus(id, "done");
+      archivePwTaskEntry(project.id, id);
+      return true;
+    }
     if (isGsi) {
       if (done) { archiveGsiTaskEntry(project.id, id); return true; }
       setGsiTaskStatus(id, "done"); // GSI archive is for finished tasks, same intent as native's requirement below
@@ -178,6 +239,10 @@ function moveTaskToColumn(id, targetCol) {
     return true;
   }
   if (targetCol === "completed") {
+    if (isPersonal) {
+      if (t.status !== "done") setPwTaskStatus(id, "done");
+      return true;
+    }
     if (isGsi) {
       if (t.status !== "done") setGsiTaskStatus(id, "done");
       return true;
@@ -190,7 +255,9 @@ function moveTaskToColumn(id, targetCol) {
   // to come back to "open" first before its date means anything. GSI
   // has no boolean "done" to just flip back — it's reopened to "todo",
   // since which of todo/progress/blocked it was before "done" isn't tracked.
-  if (isGsi) {
+  if (isPersonal) {
+    if (t.status === "done") setPwTaskStatus(id, "todo");
+  } else if (isGsi) {
     if (t.status === "done") setGsiTaskStatus(id, "todo");
   } else {
     if (t.archived) restoreArchivedTaskEntry(id);
@@ -200,24 +267,47 @@ function moveTaskToColumn(id, targetCol) {
   if (targetCol === "today") { editTaskMeta(id, "dueDate", todayStr); return true; }
   if (targetCol === "nodate") { editTaskMeta(id, "dueDate", ""); return true; }
   if (targetCol === "upcoming") {
-    if (!curDate) {
-      const v = prompt("Set a due date for this task (YYYY-MM-DD):", "");
-      if (v && v.trim()) {
-        const val = v.trim();
-        if (/^\d{4}-\d{2}-\d{2}$/.test(val) && val > todayStr) editTaskMeta(id, "dueDate", val);
-        else { toast("Enter a future date (YYYY-MM-DD) after today"); return false; }
-      }
-      return true; // left blank on purpose — task stays undated, lands back in No Date on re-render
-    }
-    if (curDate <= todayStr) { // was Today/Overdue — push forward so it actually qualifies as "upcoming"
+    /* An undated task dragged here used to open a prompt() demanding a
+       hand-typed YYYY-MM-DD — in the middle of a drag, which is the worst
+       possible moment to stop and type, and with no calendar to consult.
+       Mistype it and the drop was rejected outright and the card sprang
+       back.
+
+       Dropping onto "Upcoming" already states the intent: this is due,
+       and later than today. Tomorrow is the smallest date satisfying
+       that, so it is applied directly — exactly what the branch below
+       already did for a task dragged from Today or Overdue. The two paths
+       differed for no reason other than one having a date already.
+
+       Nothing is lost: the date is shown on the card and editable in
+       place, and dragging back to No Date clears it. */
+    if (!curDate || curDate <= todayStr) {
       const d = new Date(); d.setDate(d.getDate() + 1);
-      editTaskMeta(id, "dueDate", d.toISOString().slice(0, 10));
+      const iso = d.toISOString().slice(0, 10);
+      editTaskMeta(id, "dueDate", iso);
+      if (!curDate) toast("Due tomorrow — tap the date on the card to change it");
     }
     return true;
   }
   if (targetCol === "overdue") {
-    if (!curDate || curDate >= todayStr) { toast("Overdue needs a due date before today"); return false; }
-    return true; // already qualifies, nothing to change
+    /* Overdue used to be the only column that REFUSED a drop, on the
+       reasoning that the app shouldn't invent a date in the past. But
+       every other column here sets the date the drop implies — Today sets
+       today, Upcoming sets tomorrow — so Overdue was inconsistent, and a
+       column you can drag out of but never into reads as broken rather
+       than as principled.
+
+       Dropping here states an intent plainly: this was due and it is late.
+       Yesterday is the smallest date that satisfies it, which keeps the
+       invention to a minimum, and the date is editable on the card. A task
+       already dated in the past is left exactly as it is, so dragging a
+       genuinely old item between columns never rewrites its history. */
+    if (curDate && curDate < todayStr) return true;   // already overdue — change nothing
+    const d = new Date(); d.setDate(d.getDate() - 1);
+    const iso = d.toISOString().slice(0, 10);
+    editTaskMeta(id, "dueDate", iso);
+    toast("Marked overdue — due yesterday. Tap the date on the card to set the real one.");
+    return true;
   }
   return true;
 }
@@ -230,10 +320,21 @@ export function setTaskView(v) {
   if (switcher) switcher.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.view === v));
   renderTasks();
 }
-export function calendarPrevMonth() { calendarMonth.setMonth(calendarMonth.getMonth() - 1); renderTasks(); }
-export function calendarNextMonth() { calendarMonth.setMonth(calendarMonth.getMonth() + 1); renderTasks(); }
-export function calendarGoToday() { calendarMonth = new Date(); calendarMonth.setDate(1); renderTasks(); }
+export function calendarPrevMonth() { expandedCalDays.clear(); calendarMonth.setMonth(calendarMonth.getMonth() - 1); renderTasks(); }
+export function calendarNextMonth() { expandedCalDays.clear(); calendarMonth.setMonth(calendarMonth.getMonth() + 1); renderTasks(); }
+export function calendarGoToday() { expandedCalDays.clear(); calendarMonth = new Date(); calendarMonth.setDate(1); renderTasks(); }
+
+/* "+N more" used to be an inert <div>: it looked like a control, did
+   nothing, and the click fell through to the cell — whose handler adds a
+   NEW task. So the one affordance for seeing hidden tasks instead created
+   an extra one. It is a real button now, and stops propagation. */
+export function toggleCalendarDay(dateStr) {
+  if (expandedCalDays.has(dateStr)) expandedCalDays.delete(dateStr);
+  else expandedCalDays.add(dateStr);
+  renderTasks();
+}
 export function calendarQuickAdd(dateStr) {
+  if (calendarClickSuppressed()) return; // the click that trails a drop, not a real one
   const v = prompt(`Add a task for ${dateStr}:`);
   if (!v || !v.trim()) return;
   createNativeTask(v.trim(), dateStr);
@@ -292,19 +393,44 @@ export function openPopupDueDatePicker(id) {
 // the app already uses (toggleTask, toggleFlag/toggleProjectTaskFlag,
 // editTask/editProjectTask) — nothing task-related is reimplemented
 // here, only the display around it.
-function findAnyTask(id) {
+export function findAnyTask(id) {
   const t = state.tasks.find(x => x.id === id);
   if (t) return { task: t, isGsi: false };
   const { task: gt, project } = findProjectTask(id);
   if (gt) return { task: gt, isGsi: true, project };
+  /* Personal tasks are shaped like GSI ones (status/date/link/flag) but are
+     deliberately NOT reported as isGsi. Several callers read that flag as
+     "lives in state.gsi" and act on it — archiveGsiTaskEntry(project.id)
+     being the dangerous one — so a personal task claiming to be GSI would
+     write into the wrong tree. Callers that care about the task's SHAPE
+     test isGsi || isPersonal; callers that care about where it LIVES test
+     one flag or the other. */
+  const { task: pt, project: pp } = findPwProjectTask(id);
+  if (pt) return { task: pt, isGsi: false, isPersonal: true, project: pp };
   return null;
 }
 // Shared by the "Add a task" project picker and each task's own .t-meta
 // project select — "No project" is always added separately by the caller,
 // this only builds the actual GSI project options.
-function projectOptionsHtml(selectedId) {
-  return getProjectList().map(p => `<option value="${p.id}" ${p.id === selectedId ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+/* `scope` limits which destinations are offered:
+     "work"     — a task already inside a GSI project
+     "personal" — a task already inside a personal workspace
+     undefined  — a native task, which may go either way
+   A task never sees the opposite tree, because GSI <-> Personal moves are
+   not allowed: the two trees are separate by design, and every sync,
+   trash and health-check path assumes a task stays in the one it was
+   created in. Offering an option that would be refused is worse than not
+   offering it. */
+function projectOptionsHtml(selectedId, scope) {
+  const opt = p => `<option value="${p.id}" ${p.id === selectedId ? "selected" : ""}>${esc(p.name)}</option>`;
+  const work = getProjectList().map(opt).join("");
+  const personal = getPwProjectList().map(opt).join("");
+  if (scope === "work") return work;
+  if (scope === "personal") return personal;
+  return (work ? `<optgroup label="Work · GSI">${work}</optgroup>` : "") +
+         (personal ? `<optgroup label="Personal Workspace">${personal}</optgroup>` : "");
 }
+const projectScopeOf = t => t.isGsi ? "work" : (t.isPersonal ? "personal" : undefined);
 // Moves a task between "no project" (native) and a GSI project, or
 // between two GSI projects. Native<->GSI conversions remap the task's
 // shape the same way createNativeTask/quickAddGsiTask build one from
@@ -313,16 +439,73 @@ function projectOptionsHtml(selectedId) {
 // it rather than carrying over an event created by the other one. The
 // task keeps its id either way, so an open .t-meta panel for it stays
 // open and pointed at the same row across the conversion.
+/* The fields the detail modal owns. Moving a task between projects
+   rebuilds it from a fixed list of properties, so anything the modal
+   added has to be named here or it vanishes on the move. */
+function detailFields(t) {
+  const out = {};
+  if (t.desc) out.desc = t.desc;
+  if (Array.isArray(t.subtasks) && t.subtasks.length) out.subtasks = t.subtasks;
+  if (Array.isArray(t.labels) && t.labels.length) out.labels = t.labels;
+  if (t.priority) out.priority = t.priority;
+  if (t.createdAt) out.createdAt = t.createdAt;
+  if (t.updatedAt) out.updatedAt = t.updatedAt;
+  return out;
+}
 export function changeTaskProject(id, projectId) {
   const found = findAnyTask(id);
   if (!found) return;
-  const { task: t, isGsi } = found;
+  const { task: t, isGsi, isPersonal } = found;
+  const toPersonal = !!projectId && getPwProjectList().some(p => p.id === projectId);
+
+  // Cross-tree moves stay refused. The picker doesn't offer them, but a
+  // stale select rendered before a re-render still could.
+  if ((isGsi && toPersonal) || (isPersonal && projectId && !toPersonal)) {
+    toast("A task can't move between Work and Personal workspaces");
+    return;
+  }
+
+  if (isPersonal) {
+    if (!projectId) {
+      // Personal workspace -> the Overview list, as a personal task.
+      const plucked = pluckPwProjectTask(id);
+      if (!plucked) return;
+      state.tasks.push({
+        id: plucked.id, text: plucked.text, done: plucked.status === "done",
+        category: "personal", flag: !!plucked.flag, link: plucked.link || "",
+        dueDate: plucked.date || "", completedAt: plucked.status === "done" ? Date.now() : null,
+        googleEventId: null, position: nextManualPosition(),
+        ...detailFields(plucked)
+      });
+      persist(); rerender();
+      return;
+    }
+    changePwTaskProject(id, projectId); // between two personal workspaces
+    return;
+  }
 
   if (!isGsi) {
     if (!projectId) return; // already native, nothing to do
+    if (toPersonal) {
+      // Overview list -> a personal workspace.
+      const ok = addPwProjectTaskRaw(projectId, {
+        id: t.id, text: t.text, status: t.done ? "done" : "todo",
+        date: t.dueDate || "", link: t.link || "", flag: !!t.flag,
+        ...detailFields(t)
+      });
+      if (!ok) return;
+      state.tasks = state.tasks.filter(x => x.id !== id);
+      persist(); rerender();
+      return;
+    }
     const ok = addProjectTaskRaw(projectId, {
       id: t.id, text: t.text, status: t.done ? "done" : "todo",
-      date: t.dueDate || "", link: t.link || "", flag: !!t.flag, googleEventId: null
+      date: t.dueDate || "", link: t.link || "", flag: !!t.flag, googleEventId: null,
+      // Carried across explicitly. This remap rebuilds the task rather
+      // than moving the object, so any field not named here is dropped —
+      // which silently threw away the description, sub-tasks and labels
+      // the detail view had just been used to write.
+      ...detailFields(t)
     });
     if (!ok) return; // project vanished (e.g. deleted mid-edit) — leave the native task alone
     state.tasks = state.tasks.filter(x => x.id !== id);
@@ -336,14 +519,38 @@ export function changeTaskProject(id, projectId) {
       id: plucked.id, text: plucked.text, done: plucked.status === "done",
       category: "work", flag: !!plucked.flag, link: plucked.link || "",
       dueDate: plucked.date || "", completedAt: plucked.status === "done" ? Date.now() : null,
-      googleEventId: null, position: nextManualPosition()
+      googleEventId: null, position: nextManualPosition(),
+      ...detailFields(plucked) // same reason as above
     });
     persist(); rerender();
     return;
   }
   moveProjectTask(id, projectId); // GSI -> a different GSI project
 }
+/* Kept as the single entry point every card already calls, so nothing on
+   the board, the calendar or the GSI pages had to change. It now opens
+   the detail modal instead of the old small popup. */
+/* One entry point for "the user clicked a task card", used by every
+   surface. It swallows the click that trails a drag — a drop lands a
+   pointerup on the card, which would otherwise open the task every time
+   something was moved. */
+let dragEndedAt = 0;
+export function markDragJustEnded() { dragEndedAt = Date.now(); }
+export function openTaskCardDetail(id) {
+  if (Date.now() - dragEndedAt < 350) return;
+  if (calendarClickSuppressed()) return;
+  openTaskModal(id);
+}
+
 export function openTaskPopup(id) {
+  if (calendarClickSuppressed()) return;
+  openTaskModal(id);
+  return;
+}
+function legacyOpenTaskPopup(id) {
+  // A chip is dragged by its title button, so the drop is followed by that
+  // button's click — which would open the detail popup on top of the move.
+  if (calendarClickSuppressed()) return;
   const bg = document.getElementById("taskPopupModalBg");
   if (!bg) return;
   bg.classList.add("open");
@@ -397,7 +604,8 @@ function taskRowHtml(t) {
     ? `${esc(t.projectName)} / ${({todo:"To do",progress:"In progress",done:"Done",blocked:"Blocked"})[t.status] || "To do"}`
     : `${(t.category||"work")==="work"?"Work":"Personal"}${due ? " / " + due.text : ""}`;
   return `
-    <div class="t-row ${t.done ? "done" : ""} ${expandedTaskId===t.id ? "t-expanded" : ""}" data-task-id="${t.id}" data-is-gsi="${t.isGsi ? "1" : "0"}" onclick="toggleTaskExpanded('${t.id}')">
+    <div class="t-row ${t.done ? "done" : ""} ${expandedTaskId===t.id ? "t-expanded" : ""}" data-task-id="${t.id}" data-is-gsi="${t.isGsi ? "1" : "0"}" onclick="openTaskCardDetail('${t.id}')" role="button" tabindex="0"
+      onkeydown="if(event.key==='Enter'){event.preventDefault();openTaskCardDetail('${t.id}')}">
       ${t.isGsi ? `<div class="t-drag-handle t-drag-handle-spacer" aria-hidden="true"></div>`
                 : `<div class="t-drag-handle" title="Drag to reorder" onclick="event.stopPropagation()">⠿</div>`}
       <button class="t-chk ${t.done ? "on" : ""}" onclick="event.stopPropagation();toggleTask('${t.id}')" aria-label="Toggle task">
@@ -440,7 +648,7 @@ function taskRowHtml(t) {
       </select>`}
       <select onchange="changeTaskProject('${t.id}',this.value)" title="GSI project">
         <option value="">No project</option>
-        ${projectOptionsHtml(t.isGsi ? t.projectId : "")}
+        ${projectOptionsHtml(t.projectId || "", projectScopeOf(t))}
       </select>
       <input type="date" value="${esc(t.dueDate||"")}" onchange="editTaskMeta('${t.id}','dueDate',this.value)" title="Due date">
       <input type="text" placeholder="link" value="${esc(t.link||"")}" onchange="editTaskMeta('${t.id}','link',this.value)">
@@ -471,21 +679,27 @@ function sectionHtml(name, label, tasks) {
 // a right-aligned breadcrumb column) assumes real list-row width. Squeezed
 // into a ~230px Kanban column, the title had nowhere to go but wrap
 // extremely narrow, one word (sometimes near one character) per line,
-// making cards enormous and barely readable. This clamps the title to
-// two lines and moves metadata into a small tag row underneath instead.
+// making cards enormous and barely readable. So this card keeps the title
+// on its own line and moves metadata into a small tag row underneath.
+// The title itself is no longer truncated — the narrow-wrapping it used to
+// suffer from was a missing overflow-wrap rule, not a length problem, and
+// that is now fixed in .t-board-card-title. Long NGDR filenames wrap and
+// stay fully readable, matching the GSI and Personal boards.
 function boardCardHtml(t) {
   const due = fmtDue(t.dueDate);
   const tag = t.isGsi
     ? `${esc(t.projectName)} / ${({ todo: "To do", progress: "In progress", done: "Done", blocked: "Blocked" })[t.status] || "To do"}`
     : `${(t.category || "work") === "work" ? "Work" : "Personal"}`;
   return `
-    <div class="t-board-card ${t.done ? "done" : ""}" data-task-id="${t.id}" data-is-gsi="${t.isGsi ? "1" : "0"}" onclick="toggleTaskExpanded('${t.id}')">
+    <div class="t-board-card ${t.done ? "done" : ""}${t.flag ? " flagged" : ""}" data-task-id="${t.id}" data-is-gsi="${t.isGsi ? "1" : "0"}" onclick="openTaskCardDetail('${t.id}')" role="button" tabindex="0"
+      onkeydown="if(event.key==='Enter'){event.preventDefault();openTaskCardDetail('${t.id}')}">
       <div class="t-board-card-top">
-        <span class="t-board-card-handle" title="Drag to move" onclick="event.stopPropagation()">⠿</span>
         <button class="t-chk ${t.done ? "on" : ""}" onclick="event.stopPropagation();toggleTask('${t.id}')" aria-label="Toggle task">
           <svg viewBox="0 0 24 24"><path d="M4 13l5 5 11-12"/></svg></button>
         <span class="t-board-card-title">${esc(t.text)}</span>
-        ${t.flag ? `<span class="t-board-card-flag" title="Priority">🚩</span>` : ""}
+        <button class="t-board-card-flag ${t.flag ? "on" : ""}" aria-pressed="${!!t.flag}"
+          onclick="event.stopPropagation();toggleFlag('${t.id}')"
+          title="${t.flag ? "Remove priority" : "Mark high priority"}">🚩</button>
       </div>
       <div class="t-board-card-meta">
         ${due ? `<span class="t-board-card-date ${due.cls}">
@@ -505,7 +719,7 @@ function boardCardHtml(t) {
         <span class="t-board-card-tag">${tag}</span>
         <select class="t-board-project-sel" title="Move to project" onclick="event.stopPropagation()" onchange="event.stopPropagation();changeTaskProject('${t.id}',this.value)">
           <option value="">No project</option>
-          ${projectOptionsHtml(t.isGsi ? t.projectId : "")}
+          ${projectOptionsHtml(t.projectId || "", projectScopeOf(t))}
         </select>
         ${t.done ? (t.isGsi
           ? `<button class="t-archive-btn" onclick="event.stopPropagation();archiveGsiTaskEntry('${t.projectId}','${t.id}')" title="Archive">🗂</button>`
@@ -513,58 +727,158 @@ function boardCardHtml(t) {
       </div>
     </div>`;
 }
+/* The two bespoke quick-add rows here — a bare text box for Today, and a
+   text box plus a raw dd-mm-yyyy date field for Upcoming — are replaced by
+   the same composer the GSI and Personal boards use. They could not set a
+   priority or a link, and the date input squeezed into a column was the
+   widest, least readable control on the board.
+
+   "No Date" gains an add button it never had, which was an odd gap: it is
+   a perfectly reasonable place to capture something undated. */
 function boardQuickAddHtml(key) {
-  if (key === "today") {
-    return `
-      <div class="t-board-quickadd">
-        <input type="text" id="boardQuickAdd-today" placeholder="Add a task…" onkeydown="if(event.key==='Enter')quickAddBoardTask('today')">
-        <button class="btn btn-ghost" onclick="quickAddBoardTask('today')">+ Add</button>
-      </div>`;
-  }
-  if (key === "upcoming") {
-    return `
-      <div class="t-board-quickadd">
-        <input type="text" id="boardQuickAdd-upcoming" placeholder="Add a task…" onkeydown="if(event.key==='Enter')quickAddBoardTask('upcoming')">
-        <input type="date" id="boardQuickAddDate-upcoming" class="t-board-quickadd-date" title="Optional due date">
-        <button class="btn btn-ghost" onclick="quickAddBoardTask('upcoming')">+ Add</button>
-      </div>`;
-  }
-  return "";
-}
-function boardColumnHtml(key, label, tasks, accentClass) {
+  if (!nativeColumnAccepts(key)) return "";
+  if (isComposerOpen("native", key)) return composerHtml("native", key);
   return `
-    <div class="t-board-col" data-board-col="${key}">
-      <div class="t-board-col-head ${accentClass}">
-        <span class="t-board-col-title">${label}</span>
-        <span class="t-section-count">${tasks.length}</span>
-      </div>
+    <div class="t-board-quickadd">
+      <button class="t-board-col-add" onclick="openComposer('native','${key}')">+ Add task</button>
+    </div>`;
+}
+/* ---------- Collapsible board columns ----------
+   Completed columns grow without bound and push the useful columns off
+   screen, so they need to be foldable. Implemented once and exported,
+   because Work·GSI and Personal have Done columns with the same problem —
+   three separate implementations is how the boards drifted apart before.
+
+   Per device, not synced: folding the Done column on a phone shouldn't
+   fold it on the desktop, and a view preference must never be able to
+   bump updatedAt and take part in a sync conflict. Same treatment as the
+   task view preference and the trash collapse. */
+const COLLAPSE_KEY = "lifeos-collapsed-cols";
+function collapsedCols() {
+  try { return new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY) || "[]")); }
+  catch (_) { return new Set(); }
+}
+export function isColCollapsed(board, key) { return collapsedCols().has(board + ":" + key); }
+export function toggleBoardCol(board, key) {
+  const set = collapsedCols();
+  const id = board + ":" + key;
+  if (set.has(id)) set.delete(id); else set.add(id);
+  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...set])); } catch (_) {}
+  rerender();
+}
+
+/* The head is a button so it is keyboard reachable; the count sits outside
+   it so it reads as a label rather than part of the control.
+
+   The click is handled by ONE delegated listener on document (below)
+   rather than an inline onclick attribute. Inline handlers resolve against
+   the global scope at click time, so they depend on app.js having attached
+   the function to window — a single unrelated error during boot silently
+   turns every such control into a dead element, with no clue at the point
+   of failure. Delegation binds once, from inside the module that owns the
+   behaviour, and cannot be broken that way. */
+export function boardColHeadHtml(board, key, label, count) {
+  const collapsed = isColCollapsed(board, key);
+  return `
+    <div class="t-board-col-head">
+      <button type="button" class="t-board-col-toggle"
+        data-col-board="${board}" data-col-key="${key}"
+        aria-expanded="${!collapsed}" title="${collapsed ? "Show" : "Hide"} ${esc(label)}">
+        <span class="t-board-col-burger" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="14" height="14">
+            <path d="M2 4h12M2 8h12M2 12h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>
+          </svg>
+        </span>
+        <span class="t-board-col-title">${esc(label)}</span>
+      </button>
+      <span class="t-section-count t-board-col-count">${count}</span>
+    </div>`;
+}
+
+/* Bound once, at module load. Capture phase so it runs before any drag
+   library that might otherwise swallow the event on its way up. */
+document.addEventListener("click", (evt) => {
+  const btn = evt.target.closest?.(".t-board-col-toggle");
+  if (!btn) return;
+  evt.preventDefault();
+  evt.stopPropagation();
+  toggleBoardCol(btn.dataset.colBoard, btn.dataset.colKey);
+}, true);
+
+/* accentClass is gone: the per-column heading colours it carried were
+   dropped when the boards moved to the reference's white headings, so it
+   had become an argument that was passed and never used. */
+function boardColumnHtml(key, label, tasks) {
+  return `
+    <div class="t-board-col ${isColCollapsed("native", key) ? "t-col-collapsed" : ""}" data-board-col="${key}">
+      ${boardColHeadHtml("native", key, label, tasks.length)}
       <div class="t-board-col-body">
         ${tasks.length ? tasks.map(boardCardHtml).join("") : `<p class="hint" style="padding:10px 4px">Nothing here.</p>`}
       </div>
       ${boardQuickAddHtml(key)}
     </div>`;
 }
+/* Kept as a thin redirect: the old inline inputs are gone, but a stale
+   cached page or a bookmarklet could still call this. */
 export function quickAddBoardTask(key) {
-  const textEl = document.getElementById(`boardQuickAdd-${key}`);
-  if (!textEl) return;
-  const v = textEl.value.trim();
-  if (!v) return;
-  const dueDate = key === "today" ? new Date().toISOString().slice(0, 10)
-    : (document.getElementById("boardQuickAddDate-upcoming")?.value || "");
-  createNativeTask(v, dueDate);
-  textEl.value = "";
-  const dateEl = document.getElementById("boardQuickAddDate-upcoming");
-  if (dateEl) dateEl.value = "";
-  persist(); rerender();
+  if (nativeColumnAccepts(key)) openComposer("native", key);
 }
 function renderBoardView(overdueGroup, todayGroup, upcomingGroup, noDateGroup, done) {
   return `<div class="t-board">
-    ${boardColumnHtml("overdue", "Overdue", overdueGroup, "t-board-overdue")}
-    ${boardColumnHtml("today", "Today", todayGroup, "t-board-today")}
-    ${boardColumnHtml("upcoming", "Upcoming", upcomingGroup, "")}
-    ${boardColumnHtml("nodate", "No Date", noDateGroup, "")}
-    ${boardColumnHtml("completed", "Completed", done, "")}
+    ${boardColumnHtml("overdue", "Overdue", overdueGroup)}
+    ${boardColumnHtml("today", "Today", todayGroup)}
+    ${boardColumnHtml("upcoming", "Upcoming", upcomingGroup)}
+    ${boardColumnHtml("nodate", "No Date", noDateGroup)}
+    ${boardColumnHtml("completed", "Completed", done)}
   </div>`;
+}
+
+// ---------- Calendar view: drag a task onto another day to reschedule it ----------
+// Every day cell is a Sortable container in one shared group, which is what
+// lets a chip cross from one day to another. The drop does nothing itself
+// beyond working out the target date and handing it to editTaskMeta — the
+// single function the date picker, the popup and the board already use — so
+// persistence, re-render and Google Calendar sync stay in one place and
+// GSI-sourced tasks reschedule in their real project rather than in a copy.
+let calSortableInstances = [];
+let calDragEndedAt = 0; // see calendarClickSuppressed()
+function destroyCalSortables() {
+  calSortableInstances.forEach(s => { try { s.destroy(); } catch (e) { /* already gone with its container */ } });
+  calSortableInstances = [];
+}
+function initCalendarSorting() {
+  destroyCalSortables();
+  if (taskView !== "calendar" || typeof Sortable === "undefined") return;
+  // Unlike List and Board, this isn't manual ordering — it edits the due
+  // date — so it stays available even when "Sort by date" is on.
+  document.querySelectorAll("#taskList .t-cal-tasks").forEach(container => {
+    calSortableInstances.push(Sortable.create(container, {
+      group: "task-calendar",
+      draggable: ".t-cal-chip", // the "+N more" line isn't a task and mustn't be picked up
+      animation: 180,
+      delay: 300, delayOnTouchOnly: true, touchStartThreshold: 5, // a plain touch-drag should still scroll the month
+      ghostClass: "t-cal-chip-ghost", chosenClass: "t-cal-chip-chosen", dragClass: "t-cal-chip-dragging",
+      scroll: true, scrollSensitivity: 90, scrollSpeed: 12,
+      onEnd: handleCalendarDragEnd,
+    }));
+  });
+}
+function handleCalendarDragEnd(evt) {
+  calDragEndedAt = Date.now();
+  const id = evt.item.dataset.taskId;
+  const from = evt.from.dataset.calDate, to = evt.to.dataset.calDate;
+  // Re-render either way: rebuilding from real data is what makes an
+  // unchanged or rejected drop snap back, rather than trying to undo
+  // whatever SortableJS already did to the DOM.
+  if (!id || !to || to === from) { renderTasks(); return; }
+  editTaskMeta(id, "dueDate", to); // persists, re-renders and syncs on its own
+  toast(`Moved to ${new Date(to + "T00:00:00").toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" })}`);
+}
+// A drag that ends over a day cell is followed by that cell's own click,
+// which would otherwise pop the "add a task" prompt every time something
+// is dropped. Anything within a moment of a drop is that stray click.
+function calendarClickSuppressed() {
+  return Date.now() - calDragEndedAt < 400;
 }
 
 // ---------- Calendar view — a plain month grid. Only tasks with a due
@@ -584,17 +898,20 @@ function renderCalendarView(tasksWithDates) {
     if (d === null) return `<div class="t-cal-cell t-cal-empty"></div>`;
     const dateStr = `${year}-${String(month + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
     const dayTasks = byDate[dateStr] || [];
-    const shown = dayTasks.slice(0, 3);
+    const expanded = expandedCalDays.has(dateStr);
+    const shown = expanded ? dayTasks : dayTasks.slice(0, 3);
     return `
-      <div class="t-cal-cell ${dateStr === todayStr ? "t-cal-today" : ""}" onclick="calendarQuickAdd('${dateStr}')" title="Click to add a task on ${dateStr}">
+      <div class="t-cal-cell ${dateStr === todayStr ? "t-cal-today" : ""} ${expanded ? "t-cal-expanded" : ""}" data-cal-date="${dateStr}" onclick="calendarQuickAdd('${dateStr}')" title="Click to add a task on ${dateStr}">
         <div class="t-cal-daynum-row"><span class="t-cal-daynum">${d}</span><span class="t-cal-add-hint">+</span></div>
-        <div class="t-cal-tasks">
+        <div class="t-cal-tasks" data-cal-date="${dateStr}">
           ${shown.map(t => `
-            <div class="t-cal-chip ${t.done ? "done" : ""} ${t.dueDate < todayStr && !t.done ? "overdue" : ""}">
+            <div class="t-cal-chip ${t.done ? "done" : ""} ${t.dueDate < todayStr && !t.done ? "overdue" : ""}" data-task-id="${t.id}" title="Drag to another day to reschedule">
               <button class="t-cal-chip-chk" onclick="event.stopPropagation();toggleTask('${t.id}')" aria-label="Toggle complete"></button>
               <button class="t-cal-chip-title" onclick="event.stopPropagation();openTaskPopup('${t.id}')" title="${esc(t.text)}">${esc(t.text)}</button>
             </div>`).join("")}
-          ${dayTasks.length > 3 ? `<div class="t-cal-more">+${dayTasks.length - 3} more</div>` : ""}
+          ${dayTasks.length > 3 ? `<button class="t-cal-more" onclick="event.stopPropagation();toggleCalendarDay('${dateStr}')"
+            title="${expanded ? "Show fewer" : `Show all ${dayTasks.length} tasks`}"
+            aria-expanded="${expanded}">${expanded ? "Show less" : `+${dayTasks.length - 3} more`}</button>` : ""}
         </div>
       </div>`;
   }
@@ -714,6 +1031,20 @@ export function renderTasks() {
     visible = visible.concat(gsiAsTasks);
   }
 
+  /* Personal Workspace tasks are the mirror image: inherently personal, so
+     they join "Personal"/"All" and never "Work". Same normalisation, and
+     the same important caveat — these are COPIES. Nothing may be written
+     back through them; every action routes by id through findAnyTask,
+     which resolves to the real object inside state.personal. */
+  if (taskFilter === "all" || taskFilter === "personal") {
+    const pwAsTasks = getAllPwTasksFlat().map(t => ({
+      id: t.id, text: t.text, done: t.status === "done", category: "personal",
+      flag: !!t.flag, link: t.link || "", dueDate: t.date || "", completedAt: null,
+      isPersonal: true, projectId: t.projectId, projectName: t.projectName, status: t.status
+    }));
+    visible = visible.concat(pwAsTasks);
+  }
+
   const byFlagThenDate = (a, b) => {
     if (!!a.flag !== !!b.flag) return a.flag ? -1 : 1;
     if (!sortByDate) return 0;
@@ -802,12 +1133,17 @@ export function renderTasks() {
   const dragHint = document.getElementById("taskDragHint");
   if (dragHint) dragHint.style.display = (sortByDate && (taskView === "list" || taskView === "board")) ? "" : "none";
   const projSel = document.getElementById("newTaskProject");
-  if (projSel) {
+  /* Rebuilding the list while it is the focused control closes an open
+     dropdown mid-choice — and the options can't have changed if the
+     person is standing in it. Leave it alone until they step away. */
+  if (projSel && projSel !== document.activeElement) {
     const current = projSel.value;
     projSel.innerHTML = `<option value="">No project</option>${projectOptionsHtml(current)}`;
   }
+  restoreNewTaskDraft();
   initTaskSorting();
   initBoardSorting();
+  initCalendarSorting();
 }
 
 export function setTaskFilter(f) { taskFilter = f; renderTasks(); }
@@ -819,55 +1155,101 @@ export function setTaskFilter(f) { taskFilter = f; renderTasks(); }
 function nextManualPosition() {
   return state.tasks.reduce((m, t) => Math.min(m, t.position ?? 0), 0) - 1000;
 }
-function createNativeTask(text, dueDate) {
+/* Exported so the shared board composer can create a native task without
+   duplicating the category/position rules that live here. */
+export function createNativeTask(text, dueDate) {
   const defaultCategory = (taskFilter === "work" || taskFilter === "personal") ? taskFilter : "work";
   const task = { id: uid(), text, done: false, category: defaultCategory, flag: false, link: "", dueDate: dueDate || "", googleEventId: null, position: nextManualPosition() };
   state.tasks.push(task);
   return task;
 }
+/* ---------- the "Add a task" box keeps what you typed ----------
+
+   The box lives outside every rendered region, so a repaint doesn't clear
+   it — but a reload does, and on mobile a PWA that has been backgrounded
+   for a while gets reloaded by the OS without warning. Half a task typed
+   and then lost that way is invisible to Undo and Trash, because it never
+   reached `state` at all.
+
+   Kept in localStorage, deliberately NOT in state: an unsubmitted draft
+   is this device's business, must never sync, and must never bump
+   updatedAt (which would make a stale device look "newer" — see the note
+   on persist() in state.js). */
+const NEWTASK_DRAFT_KEY = "lifeos-newtask-draft";
+export function saveNewTaskDraft(v) {
+  try {
+    if ((v || "").trim()) localStorage.setItem(NEWTASK_DRAFT_KEY, v);
+    else localStorage.removeItem(NEWTASK_DRAFT_KEY);
+  } catch (e) { /* private browsing — the draft just isn't kept */ }
+}
+function clearNewTaskDraft() {
+  try { localStorage.removeItem(NEWTASK_DRAFT_KEY); } catch (e) {}
+}
+function restoreNewTaskDraft() {
+  const el = document.getElementById("newTask");
+  if (!el || el.value || el === document.activeElement) return; // never overwrite what's on screen
+  try {
+    const draft = localStorage.getItem(NEWTASK_DRAFT_KEY);
+    if (draft) el.value = draft;
+  } catch (e) {}
+}
+
 export function addTask() {
   const el = document.getElementById("newTask"); const v = el.value.trim(); if (!v) return;
   const projSel = document.getElementById("newTaskProject");
   const projectId = projSel ? projSel.value : "";
   if (projectId) {
-    addProjectTaskRaw(projectId, { id: uid(), text: v, status: "todo", date: "", link: "", flag: false, googleEventId: null });
+    /* The picker now lists both trees, so the id has to be routed to the
+       right one. Personal is checked first because a GSI project id would
+       never appear in the personal list and vice versa — one lookup
+       decides it, with no prefix convention to keep in sync. */
+    const task = { id: uid(), text: v, status: "todo", date: "", link: "", flag: false, googleEventId: null };
+    if (getPwProjectList().some(p => p.id === projectId)) addPwProjectTaskRaw(projectId, task);
+    else addProjectTaskRaw(projectId, task);
   } else {
     createNativeTask(v, "");
     persist(); rerender();
   }
   el.value = "";
+  clearNewTaskDraft();
 }
 export function toggleTask(id) {
   const t = state.tasks.find(x => x.id === id);
   if (t) {
     t.done = !t.done;
     t.completedAt = t.done ? Date.now() : null;
-    persist(); rerender();
+    touch(t); persist(); rerender();
     syncTaskToGoogle(t, t.done ? "delete" : "create").catch(() => {}); // a completed task has nothing left to remind about; reopening it (with a due date) puts it back
     return;
   }
   const { task: gt } = findProjectTask(id);
-  if (gt) setGsiTaskStatus(id, gt.status === "done" ? "todo" : "done");
+  if (gt) { setGsiTaskStatus(id, gt.status === "done" ? "todo" : "done"); return; }
+  const { task: pt } = findPwProjectTask(id);
+  if (pt) setPwTaskStatus(id, pt.status === "done" ? "todo" : "done");
 }
 export function toggleFlag(id) {
   const t = state.tasks.find(x => x.id === id);
-  if (t) { t.flag = !t.flag; persist(); rerender(); return; }
-  toggleProjectTaskFlag(id);
+  if (t) { t.flag = !t.flag; touch(t); persist(); rerender(); return; }
+  const { task: gt } = findProjectTask(id);
+  if (gt) { toggleProjectTaskFlag(id); return; }
+  togglePwProjectTaskFlag(id);
 }
 export function editTask(id, v) {
   const t = state.tasks.find(x => x.id === id);
   if (t) {
-    t.text = v; persist();
+    t.text = v; touch(t); persist();
     if (!t.done) syncTaskToGoogle(t, t.googleEventId ? "update" : "create").catch(() => {});
     return;
   }
   const { task: gt } = findProjectTask(id);
-  if (gt) editProjectTask(id, "text", v);
+  if (gt) { editProjectTask(id, "text", v); return; }
+  const { task: pt } = findPwProjectTask(id);
+  if (pt) editPwProjectTask(id, "text", v);
 }
 export function editTaskMeta(id, field, v) {
   const t = state.tasks.find(x => x.id === id);
   if (t) {
-    t[field] = v; persist(); rerender();
+    t[field] = v; touch(t); persist(); rerender();
     if (field === "dueDate" && !t.done) {
       if (!v && t.googleEventId) syncTaskToGoogle(t, "delete").catch(() => {});
       else if (v) syncTaskToGoogle(t, t.googleEventId ? "update" : "create").catch(() => {});
@@ -878,8 +1260,11 @@ export function editTaskMeta(id, field, v) {
   // control is hidden for them in the template, so this shouldn't fire,
   // but guard anyway. "dueDate" maps to their own "date" field.
   if (field === "category") return;
-  const gsiField = field === "dueDate" ? "date" : field;
-  editProjectTask(id, gsiField, v);
+  const projField = field === "dueDate" ? "date" : field;
+  const { task: gt } = findProjectTask(id);
+  if (gt) { editProjectTask(id, projField, v); return; }
+  const { task: pt } = findPwProjectTask(id);
+  if (pt) editPwProjectTask(id, projField, v);
 }
 export function delTask(id) {
   const t = state.tasks.find(x => x.id === id);
@@ -889,7 +1274,9 @@ export function delTask(id) {
     return;
   }
   const { task: gt } = findProjectTask(id);
-  if (gt) delProjectTask(id);
+  if (gt) { delProjectTask(id); return; }
+  const { task: pt } = findPwProjectTask(id);
+  if (pt) delPwProjectTask(id);
 }
 
 // ---------- Archive Completed ----------

@@ -1,7 +1,13 @@
 /* GSI Workspace: multi-project task tracker, daily work log, structured
    meeting minutes, GSI links, personal & work documents. */
-import { state, uid, esc, persist, rerender, todayKey } from './state.js';
-import { toast, autoGrow } from './ui.js';
+import { state, uid, esc, persist, rerender, todayKey, touch } from './state.js';
+import { isComposerOpen, composerHtml, openComposer } from './composer.js';
+/* tasks.js already imports gsi.js, so this is a cycle — safe here because
+   neither module touches the other's bindings while modules are being
+   evaluated, only inside functions called later at runtime. */
+import { markDragJustEnded, boardColHeadHtml, isColCollapsed } from './tasks.js';
+import { toast, autoGrow, preserveBoardScroll } from './ui.js';
+import { describeLink } from './attach.js';
 import { moveToTrash } from './trash.js';
 import { checkGrammar } from './text-tools.js';
 import { mountRichEditor, unmountRichEditor, getRichEditor } from './rich-text.js';
@@ -216,7 +222,7 @@ function gsiCardHtml(item) {
         <textarea class="gsi-title" rows="1" onchange="editProjectTask('${item.id}','text',this.value)" oninput="autoGrow(this)">${esc(item.text)}</textarea>
         <div class="gsi-link-row">
           ${item.link
-            ? `<a href="${esc(item.link.startsWith("http")?item.link:"https://"+item.link)}" target="_blank" rel="noopener" class="gsi-link-display">🔗 ${esc(item.link.replace(/^https?:\/\//,""))}</a>
+            ? `<a href="${esc(item.link.startsWith("http")?item.link:"https://"+item.link)}" target="_blank" rel="noopener" class="gsi-link-display">${describeLink(item.link).icon} ${esc(describeLink(item.link).label)}</a>
                <button class="gsi-link-edit-btn" onclick="toggleGsiLinkEdit(event,'${item.id}')" title="Edit link">✎</button>`
             : `<button class="gsi-add-link" onclick="toggleGsiLinkEdit(event,'${item.id}')">+ Add link</button>`}
           <input type="text" class="gsi-link-input" id="gsi-link-edit-${item.id}" placeholder="Paste a link…" value="${esc(item.link||"")}"
@@ -273,14 +279,16 @@ function projectSelectorHtml(taskId) {
 function gsiBoardCardHtml(item) {
   const due = fmtGsiDate(item.date);
   return `
-    <div class="t-board-card ${item.status === "done" ? "done" : ""}" data-task-id="${item.id}">
+    <div class="t-board-card ${item.status === "done" ? "done" : ""}${item.flag ? " flagged" : ""}" data-task-id="${item.id}"
+      onclick="openTaskCardDetail('${item.id}')" role="button" tabindex="0"
+      onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openTaskCardDetail('${item.id}')}">
       <div class="t-board-card-top">
-        <span class="t-board-card-handle" title="Drag to move">⠿</span>
         <button class="t-chk ${item.status === "done" ? "on" : ""}" onclick="event.stopPropagation();setTaskStatus('${item.id}','${item.status === "done" ? "todo" : "done"}')" aria-label="Toggle done">
           <svg viewBox="0 0 24 24"><path d="M4 13l5 5 11-12"/></svg></button>
-        <textarea class="gsi-board-card-title" rows="1" onclick="event.stopPropagation()"
-          onchange="editProjectTask('${item.id}','text',this.value)" oninput="autoGrow(this)">${esc(item.text)}</textarea>
-        ${item.flag ? `<span class="t-board-card-flag" title="Priority">🚩</span>` : ""}
+        <span class="gsi-board-card-title">${esc(item.text)}</span>
+        <button class="t-board-card-flag ${item.flag ? "on" : ""}" aria-pressed="${!!item.flag}"
+          onclick="event.stopPropagation();toggleProjectTaskFlag('${item.id}')"
+          title="${item.flag ? "Remove priority" : "Mark high priority"}">🚩</button>
       </div>
       <div class="t-board-card-meta">
         <span class="t-board-card-date ${due && due.cls === "gsi-overdue" ? "overdue" : ""}">
@@ -299,15 +307,14 @@ function gsiBoardCardHtml(item) {
 }
 function gsiBoardColumnHtml(statusKey, label, tasks) {
   return `
-    <div class="t-board-col" data-board-col="${statusKey}">
-      <div class="t-board-col-head">
-        <span class="t-board-col-title">${label}</span>
-        <span class="t-section-count">${tasks.length}</span>
-      </div>
+    <div class="t-board-col ${isColCollapsed("gsi", statusKey) ? "t-col-collapsed" : ""}" data-board-col="${statusKey}">
+      ${boardColHeadHtml("gsi", statusKey, label, tasks.length)}
       <div class="t-board-col-body">
         ${tasks.length ? tasks.map(gsiBoardCardHtml).join("") : `<p class="hint" style="padding:10px 4px">Nothing here.</p>`}
       </div>
-      <button class="t-board-col-add" onclick="quickAddGsiTask('${statusKey}')" title="Add a task to ${esc(label)}">+ Add task</button>
+      ${isComposerOpen("gsi", statusKey)
+        ? composerHtml("gsi", statusKey)
+        : `<button class="t-board-col-add" onclick="quickAddGsiTask('${statusKey}')" title="Add a task to ${esc(label)}">+ Add task</button>`}
     </div>`;
 }
 function renderGsiBoardView(tasks) {
@@ -335,16 +342,61 @@ function initGsiBoardSorting() {
   document.querySelectorAll("#ngdrList .t-board-col-body").forEach(container => {
     gsiBoardSortables.push(Sortable.create(container, {
       group: "gsi-board",
-      handle: ".t-board-card-handle",
-      animation: 200,
-      delay: 300, delayOnTouchOnly: true, touchStartThreshold: 5,
+      /* Only cards are draggable. Without this Sortable treats every child
+         of the column body as an item — including the "+ Add task" button
+         and, now, the open composer, which could be picked up and dropped
+         into another column mid-typing. */
+      draggable: ".t-board-card",
+      /* No handle: the whole card is draggable, which is what people
+         expect of a Kanban card and what the ⠿ grip was getting in the
+         way of. filter lists the controls that must keep their own
+         behaviour instead of starting a drag; preventOnFilter:false lets
+         their click/change events through rather than swallowing them. */
+      filter: "button, input, select, textarea, a, .t-chk, .composer",
+      preventOnFilter: false,
+      /* The dragged clone is appended to <body> and forced onto Sortable's
+         own fallback renderer.
+
+         Without fallbackOnBody the clone stays inside the column, and the
+         column sits inside a .card that carries backdrop-filter — which
+         makes that card the containing block for position:fixed. The clone
+         is then positioned relative to the card rather than the screen, so
+         it trails the finger by the card's offset from the viewport. That
+         is the visible gap between finger and card on touch.
+
+         forceFallback keeps desktop and touch on the same code path, so
+         the two behave identically instead of desktop using native HTML5
+         drag with its own quirks. */
+      forceFallback: true,
+      fallbackOnBody: true,
+      fallbackTolerance: 4,
+      /* Long-press to lift, so a plain swipe still scrolls the board.
+         200ms rather than 300 — Todoist feels immediate because the lift
+         happens before you have consciously waited for it. */
+      delay: 200, delayOnTouchOnly: true, touchStartThreshold: 6,
+      /* Faster than the previous 200ms: the reflow animation is what makes
+         a board feel sluggish once several cards shuffle at once. */
+      animation: 140,
+      easing: "cubic-bezier(0.2, 0, 0.2, 1)",
+      /* Marks the whole document while a lift is in progress so the CSS
+         can drop the board's blur for the duration. Cleared in onEnd —
+         and also on cancel, since a drag abandoned off-screen would
+         otherwise leave the board unblurred until the next reload. */
+      onStart: () => document.body.classList.add("is-dragging"),
       ghostClass: "t-row-ghost", dragClass: "t-row-dragging", chosenClass: "t-row-chosen",
       scroll: true, scrollSensitivity: 90, scrollSpeed: 12,
       onEnd: (evt) => {
+        document.body.classList.remove("is-dragging");
+        markDragJustEnded(); // so the click that trails a drop doesn't open the task
         const taskId = evt.item.dataset.taskId;
         const toStatus = evt.to.closest(".t-board-col")?.dataset.boardCol;
-        if (taskId && toStatus) setTaskStatus(taskId, toStatus); // already persists, syncs, and re-renders
-        else renderProjects();
+        /* setTaskStatus re-renders internally, so the whole call is
+           wrapped rather than the render — otherwise the scroll would be
+           restored before the DOM it applies to has been rebuilt. */
+        preserveBoardScroll(() => {
+          if (taskId && toStatus) setTaskStatus(taskId, toStatus); // already persists, syncs, and re-renders
+          else renderProjects();
+        });
       },
     }));
   });
@@ -382,7 +434,11 @@ function renderProjects() {
 
   const listEl = document.getElementById("ngdrList");
   if (gsiTaskView === "board") {
-    listEl.innerHTML = renderGsiBoardView(active.tasks);
+    // Board gets the same sorted list List does. Per-column order is
+    // unaffected by the open/done split (done tasks all live in one
+    // column anyway), and in Default sort `ordered` still holds plain
+    // insertion order — so drag-to-reorder keeps working untouched.
+    listEl.innerHTML = renderGsiBoardView(ordered);
   } else {
     listEl.innerHTML = ordered.map(gsiCardHtml).join("") || `<div class="gsi-empty"><p>No tasks yet in ${esc(active.name)}.</p><p class="hint">Add your first task below.</p></div>`;
   }
@@ -400,7 +456,12 @@ function renderProjects() {
   // boot, before navigating here), this measurement will be wrong —
   // go() in ui.js re-runs this once the page actually becomes visible.
   document.querySelectorAll(".gsi-title").forEach(autoGrow);
-  document.querySelectorAll(".gsi-board-card-title").forEach(autoGrow);
+  /* Board card titles are <span>s — they size themselves and must NOT be
+     given an explicit height. Doing so while this page was hidden pinned
+     them to height:0 and made every board title invisible until a
+     List/Board toggle forced a re-render. autoGrow now ignores anything
+     that isn't a textarea, so this is belt-and-braces, but the call is
+     gone as well so the intent is unambiguous. */
 }
 export function openGsiDatePicker(id) {
   const input = document.getElementById(`gsi-board-date-${id}`);
@@ -422,7 +483,9 @@ export function toggleGsiLinkEdit(evt, id) {
 export function addProject() {
   const name = prompt("Name this project (e.g. NGDR, BISAG-N Integration, Field Survey):");
   if (!name || !name.trim()) return;
-  const p = { id: uid(), name: name.trim(), tasks: [], workDocs: [] };
+  const p = { id: uid(), name: name.trim(), tasks: [], workDocs: [],
+    workDocGroups: [{ id: uid(), name: "General", archived: false, docs: [] }] };
+  p.activeWorkDocGroup = p.workDocGroups[0].id;
   state.gsi.projects.push(p);
   state.gsi.activeProject = p.id;
   persist(); renderProjects();
@@ -451,20 +514,67 @@ export function delProject() {
   state.gsi.activeProject = state.gsi.projects[0].id;
   persist(); renderProjects();
 }
-export function addNgdr() {
-  const el = document.getElementById("newNgdr"); const v = el.value.trim(); if (!v) return;
-  activeProject().tasks.push({ id: uid(), text: v, status: "todo", date: "", link: "", flag: false, googleEventId: null }); el.value = "";
-  persist(); rerender();
+/* ---------- task composer ----------
+   The single add row at the bottom of the card is the one place a task
+   gets created, so date and link belong here rather than only becoming
+   editable after the fact. Both are optional and live in a collapsible
+   details row, keeping the common case (type text, press Enter) exactly
+   as fast as it was. */
+let pendingAddStatus = "todo"; // which column a new task lands in — UI-only, reset after each add
+
+export function toggleGsiAddOptions(forceOpen) {
+  const box = document.getElementById("gsiAddOptions");
+  const btn = document.getElementById("gsiAddOptsBtn");
+  if (!box) return;
+  const open = forceOpen === true ? true : !box.classList.contains("open");
+  box.classList.toggle("open", open);
+  if (btn) btn.classList.toggle("on", open);
+  if (open) document.getElementById("newNgdrDate")?.focus();
 }
-export function quickAddGsiTask(statusKey) {
-  const v = prompt("Add a task:");
-  if (!v || !v.trim()) return;
-  activeProject().tasks.push({ id: uid(), text: v.trim(), status: statusKey, date: "", link: "", flag: false, googleEventId: null });
+function renderGsiAddTarget() {
+  const el = document.getElementById("gsiAddTarget");
+  if (!el) return;
+  if (pendingAddStatus === "todo") { el.innerHTML = ""; return; }
+  const label = (STATUSES.find(([k]) => k === pendingAddStatus) || [null, pendingAddStatus])[1];
+  el.innerHTML = `Adding to ${esc(label)} <button class="gsi-add-target-clear" onclick="clearGsiAddTarget()" title="Add to To do instead">✕</button>`;
+}
+export function clearGsiAddTarget() {
+  pendingAddStatus = "todo";
+  renderGsiAddTarget();
+}
+export function addNgdr() {
+  const el = document.getElementById("newNgdr");
+  const v = el.value.trim();
+  if (!v) { el.focus(); return; }
+  const dateEl = document.getElementById("newNgdrDate");
+  const linkEl = document.getElementById("newNgdrLink");
+  const date = dateEl ? dateEl.value : "";
+  const link = linkEl ? linkEl.value.trim() : "";
+  const task = { id: uid(), text: v, status: pendingAddStatus, date, link, flag: false, googleEventId: null };
+  activeProject().tasks.push(task);
+  el.value = "";
+  if (dateEl) dateEl.value = "";
+  if (linkEl) linkEl.value = "";
+  pendingAddStatus = "todo";
   persist(); rerender();
+  // rerender() rebuilds the task list, not the static add row, so the
+  // badge has to be cleared explicitly.
+  renderGsiAddTarget();
+  el.focus(); // keep the cursor here for the next one
+  // A task created with a due date should reach Google Calendar the
+  // same way one that gets a date later does (see editProjectTask).
+  if (date && task.status !== "done") syncGsiTaskToGoogle(task, "create");
+}
+/* Opens the inline composer inside the column itself. This used to aim
+   the card's bottom add-bar at the column and scroll to it, which meant
+   clicking "+ Add task" carried you away from the column you were
+   looking at — on a tall board, far enough to lose your place. */
+export function quickAddGsiTask(statusKey) {
+  openComposer("gsi", statusKey);
 }
 export function editProjectTask(id, field, v) {
   const { task: t } = findProjectTask(id); if (!t) return;
-  t[field] = v; persist(); if (field === "text") { if (t.status !== "done") syncGsiTaskToGoogle(t, t.googleEventId ? "update" : "create"); return; }
+  t[field] = v; touch(t); persist(); if (field === "text") { if (t.status !== "done") syncGsiTaskToGoogle(t, t.googleEventId ? "update" : "create"); return; }
   rerender();
   if (field === "date" && t.status !== "done") {
     if (!v && t.googleEventId) syncGsiTaskToGoogle(t, "delete");
@@ -475,7 +585,7 @@ export function setTaskStatus(id, v) {
   const { task: t } = findProjectTask(id);
   if (t) {
     const wasDone = t.status === "done";
-    t.status = v; persist(); rerender();
+    t.status = v; touch(t); persist(); rerender();
     if (v === "done" && !wasDone) syncGsiTaskToGoogle(t, "delete");
     else if (v !== "done" && wasDone) syncGsiTaskToGoogle(t, "create");
   }
@@ -771,8 +881,175 @@ function renderLinksAndDocs() {
   if (gl) gl.innerHTML = g.links.map(l => docTabHtml(l, "title", "url", "editGsiLink", "delGsiLink")).join("") || `<p class="hint">No links yet.</p>`;
   const pd = document.getElementById("personalDocs");
   if (pd) pd.innerHTML = (g.personalDocs || []).map(d => docTabHtml(d, "name", "url", "editPersonalDoc", "delPersonalDoc")).join("") || `<p class="hint">No documents yet.</p>`;
+  renderWorkDocs();
+}
+
+/* ---------- Work documents: named tabs, each holding its own links ----------
+   Deleting still routes through Trash (30-day recovery). Archiving is the
+   separate, gentler action — the tab or link stays with the project, just
+   out of the way, and comes back from the Archived panel in one click.
+   Same split GSI tasks already draw between Archive and Trash. */
+function liveWorkDocGroups(p) { return (p.workDocGroups || []).filter(gr => !gr.archived); }
+function currentWorkDocGroup(p) {
+  const live = liveWorkDocGroups(p);
+  return live.find(gr => gr.id === p.activeWorkDocGroup) || live[0] || null;
+}
+let workDocArchiveOpen = false;
+
+function renderWorkDocs() {
+  const p = activeProject();
+  if (!p) return;
+  const live = liveWorkDocGroups(p);
+  const group = currentWorkDocGroup(p);
+
+  const tabsEl = document.getElementById("workDocTabs");
+  if (tabsEl) {
+    tabsEl.innerHTML = live.map(gr => `
+      <button class="tab ${group && gr.id === group.id ? "active" : ""}" onclick="switchWorkDocGroup('${gr.id}')">${esc(gr.name)}</button>`).join("")
+      + `<button class="tab tab-add" onclick="addWorkDocGroup()" title="New tab">＋</button>`;
+  }
+
+  const nameRow = document.getElementById("workDocGroupRow");
+  if (nameRow) nameRow.style.display = group ? "" : "none";
+  const nameEl = document.getElementById("workDocGroupName");
+  if (nameEl && group && document.activeElement !== nameEl) nameEl.value = group.name;
+
   const wd = document.getElementById("workDocs");
-  if (wd) wd.innerHTML = (activeProject().workDocs || []).map(d => docTabHtml(d, "name", "url", "editWorkDoc", "delWorkDoc")).join("") || `<p class="hint">No documents yet.</p>`;
+  if (wd) {
+    if (!group) {
+      wd.innerHTML = `<p class="hint">Every tab is archived — restore one below, or add a new tab.</p>`;
+    } else {
+      const docs = group.docs.filter(d => !d.archived);
+      wd.innerHTML = docs.map(d => workDocRowHtml(d)).join("") || `<p class="hint">No documents in this tab yet.</p>`;
+    }
+  }
+
+  // The count covers archived tabs plus archived links inside *live* tabs.
+  // Links inside an archived tab aren't listed separately — restoring the
+  // tab brings them back with it, so listing them twice would mislead.
+  const archivedGroups = (p.workDocGroups || []).filter(gr => gr.archived);
+  const archivedDocs = [];
+  live.forEach(gr => gr.docs.filter(d => d.archived).forEach(d => archivedDocs.push({ d, gr })));
+  const total = archivedGroups.length + archivedDocs.length;
+
+  const trigger = document.getElementById("workDocArchiveBtn");
+  if (trigger) {
+    trigger.style.display = total ? "" : "none";
+    trigger.textContent = `🗄 Archived (${total})`;
+  }
+  const panel = document.getElementById("workDocArchivePanel");
+  if (panel) {
+    if (!total) workDocArchiveOpen = false;
+    panel.classList.toggle("open", workDocArchiveOpen);
+    panel.innerHTML = !workDocArchiveOpen ? "" :
+      archivedGroups.map(gr => `
+        <div class="gsi-archive-row">
+          <span class="gsi-archive-text">📁 ${esc(gr.name)} <span class="hint">— tab, ${gr.docs.length} link(s)</span></span>
+          <div class="gsi-archive-actions">
+            <button class="gsi-archive-restore" onclick="restoreWorkDocGroup('${gr.id}')">↺ Restore</button>
+            <button class="gsi-archive-remove" onclick="delWorkDocGroup('${gr.id}')" title="Delete tab (recoverable from Trash)">✕</button>
+          </div>
+        </div>`).join("")
+      + archivedDocs.map(({ d, gr }) => `
+        <div class="gsi-archive-row">
+          <span class="gsi-archive-text">🔗 ${esc(d.name)} <span class="hint">— in ${esc(gr.name)}</span></span>
+          <div class="gsi-archive-actions">
+            <button class="gsi-archive-restore" onclick="restoreWorkDoc('${gr.id}','${d.id}')">↺ Restore</button>
+            <button class="gsi-archive-remove" onclick="delWorkDoc('${d.id}','${gr.id}')" title="Delete link (recoverable from Trash)">✕</button>
+          </div>
+        </div>`).join("");
+  }
+}
+// The same row docTabHtml builds, with an archive button before delete.
+function workDocRowHtml(d) {
+  const url = d.url || "";
+  const fullUrl = url.startsWith("http") ? url : "https://" + url;
+  return `
+    <div class="link-row" data-doc-id="${d.id}">
+      <a href="${esc(fullUrl)}" target="_blank" rel="noopener" class="link-row-title" onclick="linkClickPulse(this)">${esc(d.name || "")}</a>
+      <button class="link-edit-btn" onclick="toggleDocEdit('${d.id}')" title="Edit">✎</button>
+      <button class="link-edit-btn" onclick="archiveWorkDoc('${d.id}')" title="Archive — keeps it, just hides it">🗄</button>
+      <button class="del link-del-btn" onclick="delWorkDoc('${d.id}')" title="Delete">✕</button>
+      <div class="link-edit-panel ${openDocEditId === d.id ? "open" : ""}" id="docEdit-${d.id}">
+        <div class="link-edit-panel-inner">
+          <input type="text" value="${esc(d.name || "")}" placeholder="Name" onchange="editWorkDoc('${d.id}','name',this.value)">
+          <input type="text" value="${esc(url)}" placeholder="https://…" onchange="editWorkDoc('${d.id}','url',this.value)">
+        </div>
+      </div>
+    </div>`;
+}
+
+export function toggleWorkDocArchive() { workDocArchiveOpen = !workDocArchiveOpen; renderWorkDocs(); }
+export function addWorkDocGroup() {
+  const name = prompt("Name this tab (e.g. NGDR, Circulars, Field reports):");
+  if (!name || !name.trim()) return;
+  const p = activeProject();
+  const gr = { id: uid(), name: name.trim(), archived: false, docs: [] };
+  p.workDocGroups.push(gr);
+  p.activeWorkDocGroup = gr.id;
+  persist(); rerender();
+}
+export function switchWorkDocGroup(id) {
+  activeProject().activeWorkDocGroup = id;
+  persist(false); rerender();
+}
+export function renameWorkDocGroup(v) {
+  const gr = currentWorkDocGroup(activeProject());
+  if (!gr || !v.trim()) return;
+  gr.name = v.trim();
+  persist(); rerender();
+}
+export function archiveWorkDocGroup() {
+  const p = activeProject();
+  const gr = currentWorkDocGroup(p);
+  if (!gr) return;
+  gr.archived = true;
+  const next = liveWorkDocGroups(p)[0];
+  p.activeWorkDocGroup = next ? next.id : "";
+  persist(); rerender();
+  toast(`Archived "${gr.name}" — restore it from Archived`);
+}
+export function restoreWorkDocGroup(id) {
+  const p = activeProject();
+  const gr = (p.workDocGroups || []).find(x => x.id === id);
+  if (!gr) return;
+  gr.archived = false;
+  p.activeWorkDocGroup = gr.id;
+  persist(); rerender();
+  toast(`Restored "${gr.name}"`);
+}
+export function delWorkDocGroup(id) {
+  const p = activeProject();
+  const gr = (p.workDocGroups || []).find(x => x.id === id) || currentWorkDocGroup(p);
+  if (!gr) return;
+  if (!confirm(`Delete the "${gr.name}" tab and its ${gr.docs.length} link(s)? You can restore it from Trash within 30 days.`)) return;
+  moveToTrash("workDocGroup", gr, { projectId: p.id });
+  p.workDocGroups = p.workDocGroups.filter(x => x.id !== gr.id);
+  if (!p.workDocGroups.length) {
+    // A project always keeps at least one tab, otherwise Add has nowhere to go.
+    p.workDocGroups.push({ id: uid(), name: "General", archived: false, docs: [] });
+  }
+  const next = liveWorkDocGroups(p)[0] || p.workDocGroups[0];
+  p.activeWorkDocGroup = next.id;
+  persist(); rerender();
+  toast(`Deleted "${gr.name}"`, "Undo", "undoLastDeleted('workDocGroup')");
+}
+export function archiveWorkDoc(id) {
+  const gr = currentWorkDocGroup(activeProject());
+  const d = gr && gr.docs.find(x => x.id === id);
+  if (!d) return;
+  d.archived = true;
+  persist(); rerender();
+  toast(`Archived "${d.name}" — restore it from Archived`);
+}
+export function restoreWorkDoc(groupId, docId) {
+  const p = activeProject();
+  const gr = (p.workDocGroups || []).find(x => x.id === groupId);
+  const d = gr && gr.docs.find(x => x.id === docId);
+  if (!d) return;
+  d.archived = false;
+  persist(); rerender();
+  toast(`Restored "${d.name}"`);
 }
 // Delete already goes through Trash for all three (see delGsiLink /
 // delPersonalDoc / delWorkDoc below) — this just gives an accidental
@@ -785,8 +1062,18 @@ export function undoLastDeleted(type) {
   else if (type === "personalDoc") { state.gsi.personalDocs = state.gsi.personalDocs || []; state.gsi.personalDocs.unshift(entry.payload); }
   else if (type === "workDoc") {
     const p = state.gsi.projects.find(x => x.id === entry.meta?.projectId) || activeProject();
-    p.workDocs = p.workDocs || [];
-    p.workDocs.unshift(entry.payload);
+    // Fall back through: the tab it came from, the tab on screen, the first tab.
+    const gr = (p.workDocGroups || []).find(x => x.id === entry.meta?.groupId)
+      || currentWorkDocGroup(p) || (p.workDocGroups || [])[0];
+    if (!gr) return;
+    gr.docs.unshift(entry.payload);
+  }
+  else if (type === "workDocGroup") {
+    const p = state.gsi.projects.find(x => x.id === entry.meta?.projectId) || activeProject();
+    p.workDocGroups = p.workDocGroups || [];
+    entry.payload.archived = false;
+    p.workDocGroups.push(entry.payload);
+    p.activeWorkDocGroup = entry.payload.id;
   }
   else return;
   state.trash = state.trash.filter(x => x.id !== entry.id);
@@ -807,7 +1094,9 @@ export function editPersonalDoc(id, field, value) {
   d[field] = editUrlField(field, value); persist(); rerender();
 }
 export function editWorkDoc(id, field, value) {
-  const d = (activeProject().workDocs || []).find(x => x.id === id); if (!d) return;
+  const p = activeProject();
+  const gr = (p.workDocGroups || []).find(x => x.docs.some(d => d.id === id));
+  const d = gr && gr.docs.find(x => x.id === id); if (!d) return;
   d[field] = editUrlField(field, value); persist(); rerender();
 }
 export function addGsiLink() {
@@ -845,17 +1134,23 @@ export function addWorkDoc() {
   const n = document.getElementById("workDocName"), u = document.getElementById("workDocUrl");
   if (!n.value.trim() || !u.value.trim()) return toast("Name and link are required");
   const p = activeProject();
-  p.workDocs = p.workDocs || [];
-  p.workDocs.push({ id: uid(), name: n.value.trim(), url: u.value.trim() });
+  const gr = currentWorkDocGroup(p);
+  if (!gr) return toast("Add or restore a tab first");
+  gr.docs.push({ id: uid(), name: n.value.trim(), url: u.value.trim(), archived: false });
   n.value = u.value = "";
   persist(); rerender();
 }
-export function delWorkDoc(id) {
+// groupId is optional — supplied when deleting from the Archived panel,
+// where the link may sit in a tab that isn't the one currently selected.
+export function delWorkDoc(id, groupId) {
   const p = activeProject();
-  const d = (p.workDocs || []).find(x => x.id === id);
+  const gr = groupId
+    ? (p.workDocGroups || []).find(x => x.id === groupId)
+    : (p.workDocGroups || []).find(x => x.docs.some(d => d.id === id));
+  const d = gr && gr.docs.find(x => x.id === id);
   if (!d) return;
-  moveToTrash("workDoc", d, { projectId: p.id });
-  p.workDocs = (p.workDocs || []).filter(x => x.id !== id);
+  moveToTrash("workDoc", d, { projectId: p.id, groupId: gr.id });
+  gr.docs = gr.docs.filter(x => x.id !== id);
   persist(); rerender();
   toast(`Deleted "${d.name}"`, "Undo", "undoLastDeleted('workDoc')");
 }

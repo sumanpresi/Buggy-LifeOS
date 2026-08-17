@@ -34,14 +34,24 @@ function buildIndex() {
   state.feeds.forEach(f => push("News", f.name, "", () => window.open(f.url, "_blank")));
   state.quotes.forEach(q => push("Quote", q, "", () => { go("overview"); scrollToEl("quoteCard"); }));
 
-  Object.entries(state.journal).forEach(([date, text]) =>
-    text.trim() && push("Journal", text.slice(0, 120), date, () => go("dayof")));
+  // Journal entries are stored as HTML now that the editor is rich text,
+  // so index and preview the readable text — searching for a word should
+  // not miss it because a tag sits in the middle of it.
+  Object.entries(state.journal).forEach(([date, text]) => {
+    const plain = stripHtml(text);
+    plain.trim() && push("Journal", plain.slice(0, 120), date, () => go("dayof"));
+  });
 
-  const secPages = Object.assign({}, SECTION_META, { work: "Work · GSI" });
+  const secPages = Object.assign({}, SECTION_META, { work: "Work · GSI", personal: "Personal" });
   Object.entries(secPages).forEach(([key, label]) => {
     const sec = state.sections[key]; if (!sec) return;
-    (sec.notes || "").split("\n").forEach(line =>
-      line.trim() && push("Notes", line.trim().slice(0, 120), label, () => go(key)));
+    // Notes are now a list of rich-text notes per section rather than one
+    // free-text box, so index each note by its title and its readable text.
+    (sec.noteList || []).forEach(n => {
+      n.title && push("Notes", n.title, label, () => go(key));
+      stripHtml(n.html).split(/(?:\n|\.\s)/).forEach(line =>
+        line.trim() && push("Notes", line.trim().slice(0, 120), label, () => go(key)));
+    });
     (sec.links || []).forEach(l => push("Link", l.title, label, () => window.open(l.url, "_blank")));
   });
 
@@ -59,7 +69,28 @@ function buildIndex() {
   });
   state.gsi.links.forEach(l => push("Link", l.title, "GSI", () => window.open(l.url, "_blank")));
   (state.gsi.personalDocs || []).forEach(d => push("Document", d.name, "Personal", () => window.open(d.url, "_blank")));
-  (state.gsi.workDocs || []).forEach(d => push("Document", d.name, "Work", () => window.open(d.url, "_blank")));
+  // Work documents live per project, inside named tabs — the old flat
+  // state.gsi.workDocs has been empty since that move, so nothing here was
+  // reaching the index at all. Archived tabs and links stay out.
+  (state.gsi.projects || []).forEach(proj =>
+    (proj.workDocGroups || []).filter(gr => !gr.archived).forEach(gr =>
+      gr.docs.filter(d => !d.archived).forEach(d =>
+        push("Document", d.name, `${proj.name} · ${gr.name}`, () => window.open(d.url, "_blank")))));
+
+  // Personal Workspace — projects, tasks, links and documents. Mirrors the
+  // GSI block above; kept separate because the two trees are separate, and
+  // the sub-label says which workspace a hit came from so an identically
+  // worded task in both is still tellable apart in the results list.
+  (state.personal?.projects || []).forEach(p => {
+    (p.tasks || []).forEach(t =>
+      push("Personal task", t.text, p.name + " \u00b7 " + t.status, () => go("personal")));
+    (p.workDocs || []).forEach(d =>
+      push("Document", d.name, "Personal \u00b7 " + p.name, () => window.open(d.url, "_blank")));
+  });
+  (state.personal?.links || []).forEach(l =>
+    push("Link", l.title, "Personal", () => window.open(l.url, "_blank")));
+  (state.personal?.docs || []).forEach(d =>
+    push("Document", d.name, "Personal", () => window.open(d.url, "_blank")));
 
   // Finance
   (state.finance.notes || "").split("\n").forEach(line =>
@@ -76,13 +107,27 @@ function buildIndex() {
   (state.health.medicines || []).forEach(m => push("Medicine", m.name, "", () => go("health")));
   (state.health.prescriptions || []).forEach(p => push("Prescription", p.name, "", () => go("health")));
 
+  // Entertainment — books, music and video, findable by title, creator or note
+  ((state.entertainment && state.entertainment.items) || []).forEach(it => {
+    const kind = { book: "Book", music: "Music", video: "Video" }[it.type] || "Entry";
+    push(kind, it.title, [it.creator, ...(it.tags || [])].filter(Boolean).join(" \u00B7 "), () => go("entertainment"));
+    it.note && push(kind, it.note.slice(0, 120), it.title, () => go("entertainment"));
+  });
+
   // Travel Plan — every plan's notes, packing list, and stops
   (state.travel.plans || []).forEach(p => {
     push("Travel plan", p.name, "", () => go("travel"));
     (p.notes || "").split("\n").forEach(line =>
       line.trim() && push("Notes", line.trim().slice(0, 120), "Travel · " + p.name, () => go("travel")));
-    (p.packing || "").split("\n").forEach(line =>
-      line.trim() && push("Packing", line.trim(), p.name, () => go("travel")));
+    // Packing is now several named lists per plan rather than one blob —
+    // index each list's name, its items, and its rich-text notes.
+    (p.packLists || []).forEach(l => {
+      push("Packing list", l.name, p.name, () => go("travel"));
+      (l.items || []).forEach(it =>
+        it.text && push("Packing", it.text, `${p.name} · ${l.name}`, () => go("travel")));
+      stripHtml(l.notes).split(/(?:\n|\.\s)/).forEach(line =>
+        line.trim() && push("Notes", line.trim().slice(0, 120), `${p.name} · ${l.name}`, () => go("travel")));
+    });
     (p.stops || []).forEach(s => s.place && push("Stop", s.place, p.name, () => go("travel")));
   });
 
